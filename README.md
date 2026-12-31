@@ -56,7 +56,7 @@ rust/                         Rust 引擎（crate netsanitizer-engine）
 third_party/                  Go 依赖源码（离线构建用，go.mod 里 replace 指向这里）
 docs/                         架构与构建说明
 tools/make-ipk.py             .ipk 组装脚本
-tools/make-apk.py             .ipk → apk 转换脚本（同一棵树、同一份元数据）
+tools/make-apk.py             .ipk → 签名 apk 转换脚本（apk-tools 3 mkpkg，同一棵树、同一份元数据）
 dist/                         x86_64 安装包（ipk + apk）与校验值
 ```
 
@@ -70,12 +70,12 @@ dist/                         x86_64 安装包（ipk + apk）与校验值
 
 ## 安装（x86_64 安装包）
 
-仓库内 `dist/` 同时提供两种包格式，内容完全一致（apk 由 ipk 的文件树和元数据直接转换，见 `tools/make-apk.py`）：
+仓库内 `dist/` 同时提供两种包格式，内容完全一致（apk 由 ipk 的文件树和元数据转换而来，见 `tools/make-apk.py`）：
 
-| 格式 | 文件 | 适用 |
-| --- | --- | --- |
-| ipk | `dist/netsanitizer_1.0.1-r223_x86_64.ipk` | opkg 系（OpenWrt 24.10 及更早、iStoreOS 等） |
-| apk | `dist/netsanitizer-1.0.1-r223.apk` | apk 系（apk-tools 2.x 的 OpenWrt / Alpine 分支） |
+| 格式 | 文件 | 大小 | SHA256 | 签名 | 适用 |
+| --- | --- | --- | --- | --- | --- |
+| ipk | `netsanitizer_1.0.1-r223_x86_64.ipk` | 46,832,778 B | `e5b2434c…79f5f08` | 无 | opkg 系（OpenWrt 24.10 及更早版本） |
+| apk | `netsanitizer-1.0.1-r223.apk` | 47,044,461 B | `35089ad6…085212d` | RSA-2048（apk-tools v3） | apk 系（OpenWrt 25.x / apk-tools 3） |
 
 ```sh
 # ipk（opkg）
@@ -84,16 +84,19 @@ opkg install netsanitizer_1.0.1-r223_x86_64.ipk
 ```
 
 ```sh
-# apk（apk-tools）。包未签名，需要 --allow-untrusted；也可用 apk 的 key 自行签名后再装
-apk add --allow-untrusted ./netsanitizer-1.0.1-r223.apk
+# apk（apk-tools 3）：先装公钥，之后升级不必再加 --allow-untrusted
+cp netsanitizer.rsa.pub /etc/apk/keys/netsanitizer.rsa.pub
+apk add --force-non-repository ./netsanitizer-1.0.1-r223.apk
 /etc/init.d/netsanitizer start
 ```
 
-- 升级同名包即可，`/etc/config` 与 `/etc/netsanitizer` 下的配置不会被覆盖。
+- apk 已用仓库公钥 `dist/netsanitizer.rsa.pub` 签名，`apk verify --keys-dir /etc/apk/keys netsanitizer-1.0.1-r223.apk` 应输出 `OK`；没装公钥时退化为 `apk add --allow-untrusted ./netsanitizer-1.0.1-r223.apk`。
+- `--force-non-repository` 只针对“直接安装本地下载的单个 apk、不在软件源索引里”的情况，与签名无关。
+- 升级同名 ipk 时 `/etc/config` 与 `/etc/netsanitizer` 下的配置不会被覆盖；apk 侧没有 conffile 保护，重装前请先备份这两个目录。
 
 - 安装后到 LuCI「服务 → NetSanitizer」启用；默认不接管流量，需要显式开启。
 - 依赖：`nftables-json`、`ip-full`、`kmod-nft-tproxy`、`ca-bundle`、`openssl-util`、`zoneinfo-core`。
-- 校验：`dist/*.sha256`（ipk 与 apk 各一份）。
+- 校验：`dist/*.sha256`（ipk 与 apk 各一份）；apk 另可用 `apk verify --keys-dir /etc/apk/keys` 验签（公钥 `dist/netsanitizer.rsa.pub`）。
 - GitHub Releases 页同样挂了这两个包，方便直接下载。
 
 ## 从源码构建
