@@ -1,0 +1,199 @@
+#!/bin/sh
+# NetSanitizer 部署自检：比对安装包自带的文件清单与磁盘上的实际文件。
+#
+# 用途：手动部署、改名迁移、升级中断之后，常有二进制或脚本漏拷/被替换，
+#       表现为「界面某功能没反应」「体检报 missing」。这里一次性列出
+#       缺失 / 被替换 / 多出来（不在清单内）的文件。
+#
+# 清单来源（按优先级）：
+#   1) /etc/netsanitizer/package-files.lst —— 打包时由 tools/make-ipk.py 生成，
+#      每行「绝对路径 \t 字节数 \t md5」；
+#   2) /usr/lib/opkg/info/netsanitizer.list —— opkg 安装记录（只有路径）；
+#   3) 两者都没有时只做「多出文件」检测，并在 JSON 里如实标注 source=none。
+#
+# 用法：netsanitizer-deploycheck [--refresh]     （--refresh 忽略 60 秒缓存）
+. /usr/share/libubox/jshn.sh
+
+CACHE=/tmp/netsanitizer-deploycheck.json
+LST=/etc/netsanitizer/package-files.lst
+OPKG_LIST=/usr/lib/opkg/info/netsanitizer.list
+WORK=/tmp/netsanitizer-deploycheck.$$
+MISSING=$WORK.missing
+MODIFIED=$WORK.modified
+EXTRA=$WORK.extra
+PATHS=$WORK.paths
+
+if [ "$1" != "--refresh" ] && [ -f "$CACHE" ]; then
+	age=$(( $(date +%s) - $(stat -c %Y "$CACHE" 2>/dev/null || echo 0) ))
+	if [ "$age" -ge 0 ] && [ "$age" -lt 60 ]; then
+		cat "$CACHE"
+		exit 0
+	fi
+fi
+
+: > "$MISSING"
+: > "$MODIFIED"
+: > "$EXTRA"
+: > "$PATHS"
+
+EXPECTED=0
+OK_COUNT=0
+
+# 检查单个文件：$1 路径，$2 期望字节数（空=不校验），$3 期望 md5（空或 - = 不校验）
+check_one() {
+	_p=$1
+	_esz=$2
+	_emd5=$3
+	if [ ! -e "$_p" ]; then
+		printf '%s|文件不存在\n' "$_p" >> "$MISSING"
+		return 1
+	fi
+	if [ -d "$_p" ]; then
+		return 0
+	fi
+	_asz=$(wc -c < "$_p" 2>/dev/null | tr -d ' ')
+	case "$_asz" in ''|*[!0-9]*) _asz=0 ;; esac
+	case "$_p" in
+	/usr/bin/*|/usr/libexec/*|/etc/init.d/*|/etc/hotplug.d/*|/etc/uci-defaults/*)
+		if [ ! -x "$_p" ]; then
+			printf '%s|缺少可执行位\n' "$_p" >> "$MODIFIED"
+			return 3
+		fi
+		;;
+	esac
+	if [ -n "$_emd5" ] && [ "$_emd5" != "-" ]; then
+		_amd5=$(md5sum "$_p" 2>/dev/null | cut -d' ' -f1)
+		if [ "$_amd5" != "$_emd5" ]; then
+			# 文本文件常见的 BOM / CRLF 差异不算“被替换”：去掉后再比一次
+			_norm=$WORK.norm
+			tail -c +4 "$_p" 2>/dev/null | tr -d '\r' > "$_norm" 2>/dev/null
+			_nmd5=$(md5sum "$_norm" 2>/dev/null | cut -d' ' -f1)
+			if [ "$_nmd5" != "$_emd5" ]; then
+				tr -d '\r' < "$_p" > "$_norm" 2>/dev/null
+				_nmd5=$(md5sum "$_norm" 2>/dev/null | cut -d' ' -f1)
+			fi
+			rm -f "$_norm"
+			if [ "$_nmd5" != "$_emd5" ]; then
+				_bsz=$(wc -c < "$_p" 2>/dev/null | tr -d ' ')
+				printf '%s|内容与包内不一致（md5 应 %s，实际 %s，实际大小 %s）\n' \
+					"$_p" "$_emd5" "${_amd5:-未知}" "${_bsz:-未知}" >> "$MODIFIED"
+				return 3
+			fi
+		fi
+		return 0
+	fi
+	if [ -n "$_esz" ] && [ "$_esz" != "0" ] && [ "$_esz" != "-" ] && [ "$_asz" != "$_esz" ]; then
+		printf '%s|大小不符（应 %s 字节，实际 %s 字节）\n' "$_p" "$_esz" "$_asz" >> "$MODIFIED"
+		return 3
+	fi
+	return 0
+}
+
+SOURCE=none
+if [ -s "$LST" ]; then
+	SOURCE=package-list
+	TAB=$(printf '\t')
+	while IFS="$TAB" read -r p sz md5; do
+		[ -n "$p" ] || continue
+		case "$p" in
+		/etc/config/*|/etc/netsanitizer/*) continue ;;   # 配置与规则数据允许用户改，不参与校验
+		/*) ;;
+		*) continue ;;
+		esac
+		EXPECTED=$((EXPECTED + 1))
+		printf '%s\n' "$p" >> "$PATHS"
+		check_one "$p" "$sz" "$md5" && OK_COUNT=$((OK_COUNT + 1))
+	done < "$LST"
+elif [ -s "$OPKG_LIST" ]; then
+	SOURCE=opkg-db
+	while read -r p; do
+		[ -n "$p" ] || continue
+		case "$p" in
+		*/) continue ;;      # 目录项不进清单
+		/*) ;;
+		*) continue ;;
+		esac
+		EXPECTED=$((EXPECTED + 1))
+		printf '%s\n' "$p" >> "$PATHS"
+		check_one "$p" "" "" && OK_COUNT=$((OK_COUNT + 1))
+	done < "$OPKG_LIST"
+fi
+
+# 多出来的组件：磁盘上有、清单里没有的 netsanitizer-* 文件
+for f in /usr/bin/netsanitizer* /usr/libexec/rpcd/netsanitizer; do
+	[ -e "$f" ] || continue
+	if [ -s "$PATHS" ] && grep -qx "$f" "$PATHS" 2>/dev/null; then
+		continue
+	fi
+	case "$f" in
+	*.bak*|*-old|*.tmp) continue ;;
+	esac
+	printf '%s|不在安装包清单内（手工放入或被改名替换）\n' "$f" >> "$EXTRA"
+done
+
+MISSING_N=$(wc -l < "$MISSING" 2>/dev/null | tr -d ' ')
+MODIFIED_N=$(wc -l < "$MODIFIED" 2>/dev/null | tr -d ' ')
+EXTRA_N=$(wc -l < "$EXTRA" 2>/dev/null | tr -d ' ')
+case "$MISSING_N" in ''|*[!0-9]*) MISSING_N=0 ;; esac
+case "$MODIFIED_N" in ''|*[!0-9]*) MODIFIED_N=0 ;; esac
+case "$EXTRA_N" in ''|*[!0-9]*) EXTRA_N=0 ;; esac
+
+json_init
+json_add_string schema "netsanitizer-deploycheck-v1"
+json_add_string checked_at "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+json_add_string package_version "$(cat /etc/netsanitizer/version 2>/dev/null)"
+json_add_string build_commit "$(cat /etc/netsanitizer/build_commit 2>/dev/null)"
+json_add_string source "$SOURCE"
+json_add_int expected "$EXPECTED"
+json_add_int ok_count "$OK_COUNT"
+json_add_int missing_count "$MISSING_N"
+json_add_int modified_count "$MODIFIED_N"
+json_add_int extra_count "$EXTRA_N"
+
+json_add_array missing
+while IFS='|' read -r p reason; do
+	[ -n "$p" ] || continue
+	json_add_object
+	json_add_string path "$p"
+	json_add_string reason "$reason"
+	json_close_object
+done < "$MISSING"
+json_close_array
+
+json_add_array modified
+while IFS='|' read -r p reason; do
+	[ -n "$p" ] || continue
+	json_add_object
+	json_add_string path "$p"
+	json_add_string reason "$reason"
+	json_close_object
+done < "$MODIFIED"
+json_close_array
+
+json_add_array extra
+while IFS='|' read -r p reason; do
+	[ -n "$p" ] || continue
+	json_add_object
+	json_add_string path "$p"
+	json_add_string reason "$reason"
+	json_close_object
+done < "$EXTRA"
+json_close_array
+
+if [ "$MISSING_N" -eq 0 ] && [ "$MODIFIED_N" -eq 0 ]; then
+	json_add_boolean ok 1
+else
+	json_add_boolean ok 0
+fi
+
+rm -f "$MISSING" "$MODIFIED" "$EXTRA" "$PATHS"
+
+if json_dump > "$CACHE" 2>/dev/null; then
+	cat "$CACHE"
+else
+	rm -f "$CACHE"
+	json_init
+	json_add_boolean ok 0
+	json_add_string error "jsonsh dump failed"
+	json_dump
+fi

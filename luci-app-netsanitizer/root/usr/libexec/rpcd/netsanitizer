@@ -659,6 +659,7 @@ list)
 	"policyai_results": {},
 	"policyai_recalc": {},
 	"health": {},
+	"deploycheck": { "refresh": "boolean" },
 	"rulesaudit": {},
 	"rulesaudit_refresh": {},
 	"rulespack": {},
@@ -1759,6 +1760,29 @@ call)
 			json_init
 			json_add_boolean ok 0
 			json_add_string error "netsanitizer-health missing"
+			json_dump
+		fi
+		;;
+	deploycheck)
+		if [ -x /usr/bin/netsanitizer-deploycheck ]; then
+			refresh=$(json_get_var refresh refresh 2>/dev/null; printf '%s' "$refresh")
+			if [ "$refresh" = "true" ] || [ "$refresh" = "1" ]; then
+				out=$(/usr/bin/netsanitizer-deploycheck --refresh 2>/tmp/netsanitizer-deploycheck.err)
+			else
+				out=$(/usr/bin/netsanitizer-deploycheck 2>/tmp/netsanitizer-deploycheck.err)
+			fi
+			if [ -n "$out" ]; then
+				printf '%s\n' "$out"
+			else
+				json_init
+				json_add_boolean ok 0
+				json_add_string error "$(cat /tmp/netsanitizer-deploycheck.err 2>/dev/null)"
+				json_dump
+			fi
+		else
+			json_init
+			json_add_boolean ok 0
+			json_add_string error "netsanitizer-deploycheck missing"
 			json_dump
 		fi
 		;;

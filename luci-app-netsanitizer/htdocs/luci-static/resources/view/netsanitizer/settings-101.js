@@ -436,6 +436,174 @@ function yaraInit(node) {
 		yaraRenderRules(rl);
 }
 
+
+/* ===== 部署自检：比对安装包文件清单与磁盘实际文件 ===== */
+var callDeployCheck = rpc.declare({ object: 'netsanitizer', method: 'deploycheck', params: [ 'refresh' ] });
+
+function deployChip(text, ok) {
+	var el = document.createElement('span');
+	el.className = 'nsz-chip';
+	el.textContent = text;
+	el.style.cssText = 'display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border:1px solid ' +
+		(ok ? '#cfeadd' : '#e3e8f2') + ';border-radius:999px;background:' + (ok ? '#f2fbf6' : '#fff') +
+		';font-size:11.5px;color:' + (ok ? '#0f7b3f' : '#5a6579');
+	return el;
+}
+
+function deployTable(rows) {
+	var tb = document.createElement('table');
+	tb.className = 'nsz-table';
+	tb.style.cssText = 'width:100%;border-collapse:collapse;font-size:12px;margin-top:6px;table-layout:fixed';
+	var head = document.createElement('tr');
+	[ [ _('类型'), '86px', '' ], [ _('文件'), '38%', 'mono' ], [ _('说明'), '', '' ] ].forEach(function(col) {
+		var th = document.createElement('th');
+		th.textContent = col[0];
+		th.style.cssText = 'text-align:left;padding:6px 8px;border-bottom:1px solid #e8edf5;color:#8590a5;font-weight:600;' +
+			(col[1] ? 'width:' + col[1] + ';' : '');
+		head.appendChild(th);
+	});
+	tb.appendChild(head);
+	rows.forEach(function(r) {
+		var tr = document.createElement('tr');
+		var c1 = document.createElement('td');
+		c1.textContent = r.kind;
+		c1.style.cssText = 'padding:6px 8px;border-bottom:1px solid #f2f5fa;color:' + r.cls + ';font-weight:600';
+		var c2 = document.createElement('td');
+		c2.textContent = r.path;
+		c2.style.cssText = 'padding:6px 8px;border-bottom:1px solid #f2f5fa;font-family:ui-monospace,Menlo,Consolas,monospace;' +
+			'word-break:break-all;color:#1f2430';
+		var c3 = document.createElement('td');
+		c3.textContent = r.reason;
+		c3.style.cssText = 'padding:6px 8px;border-bottom:1px solid #f2f5fa;color:#6b768c';
+		tr.appendChild(c1); tr.appendChild(c2); tr.appendChild(c3);
+		tb.appendChild(tr);
+	});
+	return tb;
+}
+
+function deployInit(pane) {
+	var card = document.createElement('div');
+	card.style.cssText = 'margin:14px 18px 18px;padding:16px 18px 18px;border:1px solid #e4eaf4;border-radius:16px;' +
+		'background:#fff;box-shadow:0 6px 20px rgba(35,60,110,.05)';
+
+	var head = document.createElement('div');
+	head.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap';
+	var title = document.createElement('div');
+	title.style.cssText = 'font-size:14px;font-weight:700;color:#1f2430';
+	title.textContent = _('部署自检');
+	head.appendChild(title);
+
+	var chips = document.createElement('div');
+	chips.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;flex:1 1 auto';
+	head.appendChild(chips);
+
+	var btnCheck = document.createElement('button');
+	btnCheck.className = 'btn cbi-button cbi-button-apply';
+	btnCheck.textContent = _('立即检查');
+	var btnCopy = document.createElement('button');
+	btnCopy.className = 'btn cbi-button cbi-button-reset';
+	btnCopy.textContent = _('复制问题清单');
+	btnCopy.disabled = true;
+	head.appendChild(btnCheck);
+	head.appendChild(btnCopy);
+	card.appendChild(head);
+
+	var hint = document.createElement('div');
+	hint.style.cssText = 'margin-top:7px;font-size:11.5px;color:#8590a5;line-height:1.65';
+	hint.textContent = _('比对安装包文件清单与磁盘上的实际文件：缺失=该功能会直接失效；被替换=二进制或脚本与包内不一致；多出=不在清单内的手工文件。只读检查，不改动任何文件。');
+	card.appendChild(hint);
+
+	var out = document.createElement('div');
+	out.style.cssText = 'margin-top:12px;font-size:12px;color:#8590a5';
+	out.textContent = _('点“立即检查”开始。');
+	card.appendChild(out);
+	pane.appendChild(card);
+
+	var lastProblems = [];
+
+	function setChips(d) {
+		chips.textContent = '';
+		if (!d) {
+			return;
+		}
+		var src = d.source === 'package-list' ? _('清单：安装包')
+			: (d.source === 'opkg-db' ? _('清单：opkg 记录') : _('清单：不可用'));
+		chips.appendChild(deployChip(src, d.source !== 'none'));
+		chips.appendChild(deployChip(_('版本 ') + (d.package_version || '—')));
+		if (typeof d.expected === 'number') {
+			chips.appendChild(deployChip(_('应装 ') + d.expected));
+		}
+		chips.appendChild(deployChip(
+			_('缺失 ') + (d.missing_count || 0) + _(' · 被替换 ') + (d.modified_count || 0) +
+			_(' · 多出 ') + (d.extra_count || 0), !!d.ok));
+	}
+
+	function render(d) {
+		out.textContent = '';
+		out.style.cssText = 'margin-top:12px;font-size:12px;color:#1f2430';
+		if (!d || d.error) {
+			var err = document.createElement('div');
+			err.style.cssText = 'font-size:12px;color:#c0362c';
+			err.textContent = _('自检失败：') + ((d && d.error) || _('无返回'));
+			out.appendChild(err);
+			setChips(null);
+			return;
+		}
+		setChips(d);
+		var rows = [];
+		(d.missing || []).forEach(function(x) { rows.push({ kind: _('缺失'), path: x.path, reason: x.reason, cls: '#c0362c' }); });
+		(d.modified || []).forEach(function(x) { rows.push({ kind: _('被替换'), path: x.path, reason: x.reason, cls: '#b26a00' }); });
+		(d.extra || []).forEach(function(x) { rows.push({ kind: _('多出'), path: x.path, reason: x.reason, cls: '#5a6579' }); });
+		lastProblems = rows;
+
+		var sum = document.createElement('div');
+		sum.style.cssText = 'font-size:12.5px;font-weight:600;color:' + (d.ok ? '#0f7b3f' : '#c0362c');
+		sum.textContent = d.ok
+			? (_('全部一致：清单内 ') + d.expected + _(' 个文件都在位'))
+			: (_('发现问题 ') + ((d.missing_count || 0) + (d.modified_count || 0)) + _(' 个'));
+		out.appendChild(sum);
+
+		if (rows.length) {
+			out.appendChild(deployTable(rows));
+		}
+		if (d.source === 'none') {
+			var nb = document.createElement('div');
+			nb.style.cssText = 'margin-top:8px;font-size:11.5px;color:#b26a00';
+			nb.textContent = _('没找到安装包文件清单（/etc/netsanitizer/package-files.lst 或 opkg 记录），只能列出“不在清单内”的手工文件；请用正式安装包重装以恢复清单。');
+			out.appendChild(nb);
+		}
+		var foot = document.createElement('div');
+		foot.style.cssText = 'margin-top:8px;font-size:11px;color:#9aa4b8';
+		foot.textContent = _('检查时间 ') + (d.checked_at || '—');
+		out.appendChild(foot);
+		btnCopy.disabled = !rows.length;
+	}
+
+	function run(refresh) {
+		btnCheck.disabled = true;
+		out.style.cssText = 'margin-top:12px;font-size:12px;color:#8590a5';
+		out.textContent = _('检查中…（要读一遍清单内文件的 md5，稍等）');
+		callDeployCheck(refresh ? '1' : '0').then(function(d) {
+			btnCheck.disabled = false;
+			render(d);
+		}).catch(function(e) {
+			btnCheck.disabled = false;
+			render({ error: (e && e.message) || _('rpc 调用失败') });
+		});
+	}
+
+	btnCheck.addEventListener('click', function() { run(true); });
+	btnCopy.addEventListener('click', function() {
+		var text = lastProblems.map(function(r) { return r.kind + '\t' + r.path + '\t' + r.reason; }).join('\n');
+		var done = function() { ui.addNotification(null, E('p', {}, _('问题清单已复制到剪贴板')), 'info'); };
+		if (navigator.clipboard && navigator.clipboard.writeText) {
+			navigator.clipboard.writeText(text).then(done).catch(function() { window.prompt(_('复制下面的清单'), text); });
+		} else {
+			window.prompt(_('复制下面的清单'), text);
+		}
+	});
+}
+
 return view.extend({
 	handleSaveApply: function(ev, mode) {
 		return this.super('handleSaveApply', [ev, mode]).then(function() {
@@ -1803,6 +1971,13 @@ return view.extend({
 				try { yaraInit(node); } catch (e) {}
 				return node;
 			}
+			/* 部署自检：独立标签页，只读扫描磁盘，点按钮才跑 */
+			var deployPane = document.createElement('div');
+			deployPane.className = 'nsz-pane';
+			sec.appendChild(deployPane);
+			groups.push({ title: _('部署自检'), pane: deployPane });
+			try { deployInit(deployPane); } catch (e) {}
+
 			var bar = document.createElement('ul');
 			bar.className = 'nsz-tabs';
 			groups.forEach(function(g, idx) {

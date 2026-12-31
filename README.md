@@ -149,6 +149,16 @@ python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r223
 - IPS / YARA 默认 shadow，确认误报后再切 enforce。
 - 仓库内所有外部地址都是使用者自己填的，不含作者服务器、内网地址与账号信息。
 
+## 部署自检（安装后核对文件完整性）
+
+设置页「部署自检」标签页可以把磁盘上的实际文件与安装包内的文件清单逐条比对，判断这次升级/手工替换有没有漏文件、装错版本。
+
+- 清单来源优先级：`/etc/netsanitizer/package-files.lst`（打包时自动生成，含路径/大小/md5）→ `/usr/lib/opkg/info/netsanitizer.list`（apk 系无此文件时退化）→ 都没有时只检查“多出文件”。
+- 只校验程序与前端（`/usr/bin`、`/usr/libexec`、`/usr/share/rpcd`、`/usr/share/luci`、`/www/luci-static`、`/etc/init.d`、`/etc/hotplug.d`、`/etc/uci-defaults`、`/lib/upgrade/keep.d`），**不校验** `/etc/config` 与 `/etc/netsanitizer` 下的运行数据，所以改配置不会误报。
+- 结果分四类：`缺失`（功能会直接失效）、`被替换`（大小或 md5 与包内不一致）、`多出`（不在清单内的手工文件）、`一致`；只读检查，不改动任何文件。
+- 命令行等价调用：`/usr/bin/netsanitizer-deploycheck --refresh`，或 `ubus call netsanitizer deploycheck '{"refresh":true}'`；结果缓存 60 秒，`--refresh` 忽略缓存。
+- 包内 `netsanitizerd-full` 是软链、现场常被做成独立副本，自检按“内容相同即通过”兼容两种形态。
+
 ## 版本
 
 - 当前基线：**1.0.1-r223**（Go 主程序与 Rust 边缘同版本号，x86_64 安装包见 `dist/`）

@@ -127,6 +127,68 @@ def build_tree(stage, version):
         open(menu, "w", encoding="utf-8", newline="\n").write(txt)
 
 
+MANIFEST_PREFIXES = (
+    "/usr/bin/",
+    "/usr/libexec/",
+    "/usr/share/rpcd/",
+    "/usr/share/luci/",
+    "/www/luci-static/",
+    "/etc/init.d/",
+    "/etc/hotplug.d/",
+    "/etc/uci-defaults/",
+    "/lib/upgrade/keep.d/",
+)
+MANIFEST_SELF = "/etc/netsanitizer/package-files.lst"
+
+
+def write_file_manifest(stage):
+    """生成部署自检用的文件清单（只收程序与前端，配置和规则数据不参与）。
+
+    /etc/config/* 与 /etc/netsanitizer 下的数据是允许用户改的（conffile、订阅、
+    手工规则），把它们写进清单只会让自检天天报“被替换”，所以一律排除。
+    格式：每行「绝对路径 \t 字节数 \t md5」，符号链接的字节数与 md5 都写 "-"。
+    """
+    lines = []
+    for base, dirs, files in os.walk(stage):
+        dirs.sort()
+        for fn in sorted(files):
+            fp = os.path.join(base, fn)
+            rel = "/" + os.path.relpath(fp, stage).replace(os.sep, "/")
+            if rel == MANIFEST_SELF:
+                continue
+            if not rel.startswith(MANIFEST_PREFIXES):
+                continue
+            if rel.endswith("/ui-build.txt"):
+                # 前端构建戳，随 UI 同步脚本变化，不作为内容校验对象
+                lines.append("%s\t-\t-" % rel)
+                continue
+            if rel.startswith("/usr/share/luci/menu.d/"):
+                # 打包时会把 action.version 重写成构建时戳，内容 hash 与仓库不可比，
+                # 因此这类文件只校验“存在”，不校验大小与 md5。
+                lines.append("%s\t-\t-" % rel)
+                continue
+            if os.path.islink(fp):
+                lines.append("%s\t-\t-" % rel)
+                continue
+            with open(fp, "rb") as f:
+                md5 = hashlib.md5(f.read()).hexdigest()
+            lines.append("%s\t%d\t%s" % (rel, os.path.getsize(fp), md5))
+
+    # 包内 netsanitizerd-full 是 netsanitizerd 的软链，但现场部署常把它做成独立副本；
+    # 两者内容必须相同，这里补一条同样的期望值，避免软链/副本两种形态被误报“多出”。
+    main = "/usr/bin/netsanitizerd"
+    full = "/usr/bin/netsanitizerd-full"
+    ent = [ln for ln in lines if ln.startswith(main + "\t")]
+    if ent and not any(ln.startswith(full + "\t") for ln in lines):
+        lines.append(full + ent[0][len(main):])
+    out = os.path.join(stage, "etc", "netsanitizer", "package-files.lst")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w", newline="\n") as f:
+        f.write("\n".join(sorted(lines)) + "\n")
+    print("manifest: %d 个程序/前端文件写入 %s" % (len(lines), MANIFEST_SELF))
+    return len(lines)
+
+
 def add_tree(tf, root):
     for base, dirs, files in os.walk(root):
         dirs.sort()
@@ -249,6 +311,7 @@ def main():
     stage = tempfile.mkdtemp(prefix="nsz-ipk-")
     try:
         build_tree(stage, version)
+        write_file_manifest(stage)
         make_ipk(stage, version, args.arch, args.out)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
