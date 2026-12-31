@@ -3389,6 +3389,11 @@ impl RuleSet {
         )
     }
 
+    /// 站点专属 CSS（独立 id 注入，见 `CosmeticSet::site_css_for`）。
+    pub fn site_css_for(&self, host: &str, max_bytes: usize) -> (Arc<String>, usize) {
+        self.cosmetic.site_css_for(host, max_bytes, &self.spec_off)
+    }
+
     /// DNS 前置阻断专用查询的三态结果。
     ///
     /// DNS 层没有 path / 资源类型 / 来源页语义，用完整 `match_request` 会拿

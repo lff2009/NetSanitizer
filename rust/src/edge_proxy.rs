@@ -2326,6 +2326,17 @@ async fn transform_response(
                 state.counters.css_injected.fetch_add(n as u64, Ordering::Relaxed);
             }
         }
+        // 站点专属 CSS：Go 侧那份会被 `SanitizeCSS` 丢过一批选择器，这里再补一份，
+        // 保证 B 站这类站点规则（广告位空壳、信息流广告卡）真正生效。
+        let (scss, sn) = state.rules.site_css_for(host, 256 * 1024);
+        if sn > 0 && !scss.is_empty() {
+            if let Some(v) = inject_site_css(&out, &scss) {
+                out = v;
+                changed = true;
+                state.counters.css_pages.fetch_add(1, Ordering::Relaxed);
+                state.counters.css_injected.fetch_add(sn as u64, Ordering::Relaxed);
+            }
+        }
         if !go_page_js_off(flags) {
             let js = state.rules.scriptlet_js(host, 96 * 1024);
             if !js.is_empty() {
@@ -2443,10 +2454,15 @@ async fn transform_response(
 
 /// 该 `Content-Encoding` 是否由我们自己解压。
 ///
-/// 只认 gzip/deflate：br/zstd 没有自带解码器，硬解只会得到垃圾字节，
-/// 所以这两类保持原样放行（漏净化但页面不坏，优先级高于猜）。
+/// 认 gzip/deflate/br：Chrome、Firefox 的 `Accept-Encoding` 都带 br，而 B 站这类
+/// CDN 即便收到 `identity` 也会回压缩体（HTTP/3 上尤其常见）。以前 br 直接放行，
+/// 结果是「H3 打开时整页不净化」——助手按钮消失、内置 CSS 隐藏不生效、首页广告位
+/// 残留「加载失败」黑块，全是这一条造成。zstd 仍无解码器，保持原样放行。
 fn decodable_encoding(enc: &str) -> bool {
-    matches!(enc.trim().to_ascii_lowercase().as_str(), "gzip" | "x-gzip" | "deflate")
+    matches!(
+        enc.trim().to_ascii_lowercase().as_str(),
+        "gzip" | "x-gzip" | "deflate" | "br"
+    )
 }
 
 /// 按 `Content-Encoding` 解压，`cap` 是解压后允许的最大字节数（防解压炸弹）。
@@ -2471,6 +2487,11 @@ fn decode_content(enc: &str, data: &[u8], cap: usize) -> Option<Vec<u8>> {
                 let mut d2 = flate2::read::DeflateDecoder::new(data);
                 (&mut d2).take(cap as u64).read_to_end(&mut out).ok()?;
             }
+        }
+        "br" => {
+            // brotli：纯解码，失败按原样放行（调用方负责，不要把半截明文发回去）。
+            let mut d = brotli_decompressor::Decompressor::new(data, 4096);
+            (&mut d).take(cap as u64).read_to_end(&mut out).ok()?;
         }
         _ => return None,
     }
@@ -2583,6 +2604,17 @@ async fn transform_h3(
                 changed = true;
                 state.counters.css_pages.fetch_add(1, Ordering::Relaxed);
                 state.counters.css_injected.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        // 站点专属 CSS：Go 侧那份会被 `SanitizeCSS` 丢过一批选择器，这里再补一份，
+        // 保证 B 站这类站点规则（广告位空壳、信息流广告卡）真正生效。
+        let (scss, sn) = state.rules.site_css_for(host, 256 * 1024);
+        if sn > 0 && !scss.is_empty() {
+            if let Some(v) = inject_site_css(&out, &scss) {
+                out = v;
+                changed = true;
+                state.counters.css_pages.fetch_add(1, Ordering::Relaxed);
+                state.counters.css_injected.fetch_add(sn as u64, Ordering::Relaxed);
             }
         }
         if !go_page_js_off(flags) {
@@ -2821,6 +2853,28 @@ fn inject_css(html: &[u8], css: &str) -> Option<Vec<u8>> {
         Cow::Borrowed(css)
     };
     let tag = injection_tag_bytes(&format!("<style id=\"netsanitizer-inject\">{css}</style>"), html)?;
+    Some(insert_tag(html, &tag))
+}
+
+/// 站点专属 CSS 注入：独立 id（`netsanitizer-site`）。
+///
+/// 不能复用 `netsanitizer-inject`：Go 侧改写主文档时会先注入同名 style，并把它自己的
+/// CSS 过一遍 `SanitizeCSS`（无广告 token 的选择器会被丢弃）。边缘再用同 id 就会被
+/// 「已注入过」判断挡掉，于是 B 站这类站点规则永远到不了页面。独立 id + 独立生成
+/// 保证站点规则一定落地。
+fn inject_site_css(html: &[u8], css: &str) -> Option<Vec<u8>> {
+    if css.is_empty()
+        || find_bytes(html, b"id=\"netsanitizer-site\"").is_some()
+        || find_bytes(html, b"id='netsanitizer-site'").is_some()
+    {
+        return None;
+    }
+    let css = if needs_ascii_snippet(html) {
+        escape_css_snippet(css)
+    } else {
+        Cow::Borrowed(css)
+    };
+    let tag = injection_tag_bytes(&format!("<style id=\"netsanitizer-site\">{css}</style>"), html)?;
     Some(insert_tag(html, &tag))
 }
 
@@ -5772,8 +5826,18 @@ fn is_transformable(resp: &Response<()>) -> bool {
     if !resp.status().is_success() {
         return false;
     }
-    if resp.headers().get(header::CONTENT_ENCODING).is_some() {
-        return false;
+    // 压缩体不再一律放行：gzip/deflate/br 我们自己解压后再改写，只有真正没有
+    // 解码器的编码（zstd 等）才原样透传。这条以前写成「有 Content-Encoding 就
+    // 不缓冲」，导致 H3 上被 CDN 压过的 HTML 整页跳过注入（助手不出现、内置
+    // CSS 隐藏不生效），与 h2 路径的判定口径不一致。
+    if let Some(ce) = resp
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !decodable_encoding(ce) {
+            return false;
+        }
     }
     let ct = resp
         .headers()
@@ -7700,9 +7764,24 @@ mod body_limit_tests {
             .header(header::CONTENT_ENCODING, "gzip")
             .body(())
             .unwrap();
+        let br = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html")
+            .header(header::CONTENT_ENCODING, "br")
+            .body(())
+            .unwrap();
+        let zstd = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html")
+            .header(header::CONTENT_ENCODING, "zstd")
+            .body(())
+            .unwrap();
         assert!(is_transformable(&html));
         assert!(!is_transformable(&video));
-        assert!(!is_transformable(&gzip));
+        // gzip/br 有解码器，必须缓冲后改写；zstd 没有解码器，只能原样透传。
+        assert!(is_transformable(&gzip));
+        assert!(is_transformable(&br));
+        assert!(!is_transformable(&zstd));
     }
 
     #[test]

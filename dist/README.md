@@ -3,14 +3,23 @@
 二进制安装包体积较大（ipk 约 45 MB、apk 约 45 MB），放在 git 树里会让每次 clone/push 都很重，也会让推送频繁被 GitHub 前端 502 打断，所以两种格式都挂在 **Releases** 页：
 
 - 发布页：https://github.com/lff2009/NetSanitizer/releases
-- 当前版本：**1.0.1-r224**
+- 当前版本：**1.0.1-r225**
 
 | 格式 | 文件 | 大小 | SHA256 | 签名 |
 | --- | --- | --- | --- | --- |
-| ipk（opkg） | `netsanitizer_1.0.1-r224_x86_64.ipk` | 46,886,272 B | `179412f8ecf59487573c426fe4c9ed7ae9069eaf0c7012eab59c30709b58d73f` | 无（opkg 默认不校验） |
-| apk（apk-tools） | `netsanitizer-1.0.1-r224.apk` | 47,099,925 B | `26cd65b9bac5db96d5d4333b235a07eaa219e275e7b9df2f002b8a2a34f9bd47` | 无 |
+| ipk（opkg） | `netsanitizer_1.0.1-r225_x86_64.ipk` | 46,982,922 B | `96786a6d5a5743e067db213031b5b3346752a9f5d4f3fca3b1f8bdc6eb5ec1ca` | 无（opkg 默认不校验） |
+| apk（apk-tools） | `netsanitizer-1.0.1-r225.apk` | 47,212,287 B | `4230e3664df3b9d6be48a5417bbb65f54b332a9f10841b67ecb7714fda65ab12` | 无 |
 
 本版 apk 按需求不再签名，安装时必须带 `--allow-untrusted`。`netsanitizer.rsa.pub` 只是历史上签名包的公钥，当前包不使用。
+
+## 本版变更（1.0.1-r225）
+
+- 修复 HTTP/3（QUIC）通道上「整页不净化」：以前只要响应带任意 `Content-Encoding` 就不缓冲改写，而 B 站等 CDN 即便收到 `Accept-Encoding: identity` 也回 `br` 压缩体，结果是 H3 上助手按钮不出现、内置隐藏 CSS 不生效。现在 `gzip/deflate/br` 都先解压再改写，只有 zstd 等没有解码器的编码才原样透传。
+- 修复站点专属隐藏规则被丢弃：规则提供进程 `netsanitizer-engine` 升到当前源码，B 站首页推荐楼层的 `.recommended-swipe:has(...)` 等内置规则重新生效；同时边缘新增独立 id（`netsanitizer-site`）注入一份站点专属 CSS，绕开「选择器名里没 ad 字样就被当泛化规则丢掉」的过滤。
+- 效果：B 站首页「加载失败」空壳广告位整块收起，后面的视频卡片自动回流上移；插件助手按钮在 B 站首页与视频页正常出现。
+- 版本号升至 r225。
+
+---
 
 ## 本版变更（1.0.1-r224）
 

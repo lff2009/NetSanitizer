@@ -111,6 +111,8 @@ pub struct CosmeticSet {
     generic_base_n: usize,
     generic_base_covers: bool,
     cache: std::sync::Mutex<HashMap<String, (Arc<String>, usize)>>,
+    /// 站点专属 CSS 的独立缓存（独立 id 注入用，见 `site_css_for`）。
+    site_cache: std::sync::Mutex<HashMap<String, (Arc<String>, usize)>>,
 }
 
 pub fn unsafe_page_hide(sel: &str) -> bool {
@@ -626,6 +628,92 @@ impl CosmeticSet {
             return (css, n);
         }
         (Arc::new(out), n)
+    }
+
+    /// 站点专属 CSS：内置站点规则 + 该 host 的 `##` 规则。
+    ///
+    /// 为什么要单独一份：Go 侧改写主文档时会先注入自己的 `#netsanitizer-inject`，
+    /// 那份 CSS 还要过 Go 的 `SanitizeCSS`——名字里没有 ad token 的选择器会被当成
+    /// 泛化规则丢掉，只有「内置站点规则白名单」能豁免。B 站这类容器名（
+    /// `.recommended-swipe` / `.bili-video-card`）不含 ad 字样，于是站点规则被静默
+    /// 丢弃：广告位残留「加载失败」黑块、信息流广告卡与悬浮层都不再隐藏。
+    /// 边缘用独立 id 再注入一份站点专属 CSS，绕开那层过滤。
+    pub fn site_css_for(
+        &self,
+        host: &str,
+        max_bytes: usize,
+        spec_off: &HashSet<String>,
+    ) -> (Arc<String>, usize) {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if let Ok(cache) = self.site_cache.lock() {
+            if let Some((css, n)) = cache.get(&host) {
+                return (Arc::clone(css), *n);
+            }
+        }
+        let max = if max_bytes == 0 { 256 * 1024 } else { max_bytes };
+        let mut excluded = HashSet::new();
+        for r in &self.exc_generic {
+            if r.applies(&host) {
+                excluded.insert(r.sel.clone());
+            }
+        }
+        for suf in Self::suffixes(&host) {
+            if let Some(list) = self.exc_host.get(suf) {
+                for r in list {
+                    if r.applies(&host) {
+                        excluded.insert(r.sel.clone());
+                    }
+                }
+            }
+        }
+        let mut site: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for suf in Self::suffixes(&host) {
+            if let Some(extra) = builtin_cosmetic(&suf) {
+                for sel in extra {
+                    if excluded.contains(*sel) || unsafe_page_hide(sel) || !seen.insert((*sel).to_string()) {
+                        continue;
+                    }
+                    site.push((*sel).to_string());
+                }
+            }
+        }
+        if !Self::suffix_off(spec_off, &host) {
+            for suf in Self::suffixes(&host) {
+                if let Some(list) = self.by_host.get(suf) {
+                    for r in list {
+                        if r.pos.is_empty()
+                            || excluded.contains(&r.sel)
+                            || anti_adblock_trigger(&r.sel)
+                            || unsafe_page_hide(&r.sel)
+                            || !r.applies(&host)
+                            || !seen.insert(r.sel.clone())
+                        {
+                            continue;
+                        }
+                        site.push(r.sel.clone());
+                    }
+                }
+            }
+        }
+        let mut out = String::new();
+        let mut n = 0usize;
+        for sel in site {
+            let piece = format!("{sel}{{display:none!important}}");
+            if out.len() + piece.len() > max {
+                break;
+            }
+            out.push_str(&piece);
+            n += 1;
+        }
+        let css = Arc::new(out);
+        if let Ok(mut cache) = self.site_cache.lock() {
+            if cache.len() > 4096 {
+                cache.clear();
+            }
+            cache.insert(host, (Arc::clone(&css), n));
+        }
+        (css, n)
     }
 
     pub fn scriptlet_js(&self, host: &str, max: usize) -> String {
