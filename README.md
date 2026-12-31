@@ -74,8 +74,8 @@ dist/                         x86_64 安装包（ipk + apk）与校验值
 
 | 格式 | 文件 | 大小 | SHA256 | 签名 | 适用 |
 | --- | --- | --- | --- | --- | --- |
-| ipk | `netsanitizer_1.0.1-r223_x86_64.ipk` | 46,832,778 B | `e5b2434c…79f5f08` | 无 | opkg 系（OpenWrt 24.10 及更早版本） |
-| apk | `netsanitizer-1.0.1-r223.apk` | 47,044,461 B | `35089ad6…085212d` | RSA-2048（apk-tools v3） | apk 系（OpenWrt 25.x / apk-tools 3） |
+| ipk | `netsanitizer_1.0.1-r223_x86_64.ipk` | 46,844,070 B | `54392e1d…65d1f96` | 无 | opkg 系（OpenWrt 24.10 及更早版本） |
+| apk | `netsanitizer-1.0.1-r223.apk` | 47,047,612 B | `8a141195…a691f0eb` | 无 | apk 系（OpenWrt 25.x / apk-tools 3） |
 
 ```sh
 # ipk（opkg）
@@ -84,19 +84,19 @@ opkg install netsanitizer_1.0.1-r223_x86_64.ipk
 ```
 
 ```sh
-# apk（apk-tools 3）：先装公钥，之后升级不必再加 --allow-untrusted
-cp netsanitizer.rsa.pub /etc/apk/keys/netsanitizer.rsa.pub
-apk add --force-non-repository ./netsanitizer-1.0.1-r223.apk
+# apk（apk-tools 3）：本地单个包不在软件源索引里，装未签名包必须带 --allow-untrusted
+apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r223.apk
 /etc/init.d/netsanitizer start
 ```
 
-- apk 已用仓库公钥 `dist/netsanitizer.rsa.pub` 签名，`apk verify --keys-dir /etc/apk/keys netsanitizer-1.0.1-r223.apk` 应输出 `OK`；没装公钥时退化为 `apk add --allow-untrusted ./netsanitizer-1.0.1-r223.apk`。
+- apk 包**未签名**，`apk verify` 会报 `UNTRUSTED signature`，安装时必须带 `--allow-untrusted`。完整性请用 `dist/*.sha256` 校验；`dist/netsanitizer.rsa.pub` 只是历史上签名包的公钥，当前包不再使用。
 - `--force-non-repository` 只针对“直接安装本地下载的单个 apk、不在软件源索引里”的情况，与签名无关。
 - 升级同名 ipk 时 `/etc/config` 与 `/etc/netsanitizer` 下的配置不会被覆盖；apk 侧没有 conffile 保护，重装前请先备份这两个目录。
 
 - 安装后到 LuCI「服务 → NetSanitizer」启用；默认不接管流量，需要显式开启。
 - 依赖：`nftables-json`、`ip-full`、`kmod-nft-tproxy`、`ca-bundle`、`openssl-util`、`zoneinfo-core`。
-- 校验：`dist/*.sha256`（ipk 与 apk 各一份）；apk 另可用 `apk verify --keys-dir /etc/apk/keys` 验签（公钥 `dist/netsanitizer.rsa.pub`）。
+- 校验：`dist/*.sha256`（ipk 与 apk 各一份）。
+- 装完可以在设置页「部署自检」核对文件是否装全（见下文「部署自检」）。
 - GitHub Releases 页同样挂了这两个包，方便直接下载。
 
 ## 从源码构建
