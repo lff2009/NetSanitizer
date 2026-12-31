@@ -796,6 +796,13 @@ var builtinCosmetic = map[string][]string{
 		// B 站自带的“检测到插件”提示条，即使误判也不让它露出来
 		`.adblock-tips`,
 		`.adblock-tip`,
+		// 广告接口（x/web-show/res/locs、x/vip/ads/materials）被过滤后，B 站首页
+		// 右侧推荐楼层会留下写着“加载失败”的空壳容器，占掉首屏一大块位置。
+		// 这是广告位加载失败的残留占位，不是内容被误删，按内容特征整块隐藏。
+		// 只能命中 .recommended-swipe 这一层；祖先 .recommended-container_floor-aside
+		// 装着整条首页信息流（实测 95 张卡片全在里面），隐藏祖先会把首页清空。
+		`.recommended-swipe:has(.recommended-swipe-body-error)`,
+		`.recommended-swipe-body-error`,
 	},
 	"kafan.cn": {
 		`#content_top`,

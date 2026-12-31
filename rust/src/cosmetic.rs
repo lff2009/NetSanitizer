@@ -753,6 +753,15 @@ fn builtin_cosmetic(domain: &str) -> Option<&'static [&'static str]> {
             r#".gg-floor-module"#,
             r#".adblock-tips"#,
             r#".adblock-tip"#,
+            // 广告接口（x/web-show/res/locs、x/vip/ads/materials）被过滤后，B 站
+            // 首页右侧推荐楼层会留下一个写着“加载失败”的空壳容器，占掉首屏左侧
+            // 一大块位置。这不是内容被误删，而是广告位加载失败后的残留占位，
+            // 按内容特征（容器内出现 recommended-swipe-body-error）隐藏整块。
+            // 注意：只能命中 .recommended-swipe 这一层；它的祖先
+            // .recommended-container_floor-aside 装着整条首页信息流
+            // （实测 95 张卡片全在它里面），隐藏祖先会把首页清空。
+            r#".recommended-swipe:has(.recommended-swipe-body-error)"#,
+            r#".recommended-swipe-body-error"#,
         ]),
         "kafan.cn" => Some(&["#content_top", ".comeing_show_box"]),
         _ => None,
