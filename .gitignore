@@ -1,0 +1,15 @@
+# 构建产物与本地备份
+rust/target/
+**/*.bak
+**/*.bak-*
+*.exe
+*.test
+__pycache__/
+*.pyc
+tmp/
+.DS_Store
+Thumbs.db
+# 安装包体积大，走 GitHub Releases，不进 git 树
+dist/*.ipk
+dist/*.apk
+

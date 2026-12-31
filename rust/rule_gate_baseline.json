@@ -1,0 +1,29 @@
+{
+  "generated_at": "2026-12-26T13:05:12.443123+00:00",
+  "go": {
+    "ready": true,
+    "net_rules": 49124,
+    "css_rules": 148708,
+    "domain_rules": 150302
+  },
+  "rust": {
+    "ready": true,
+    "net_rules": 48490,
+    "css_rules": 145367,
+    "domain_rules": 48490,
+    "ruleset_id": "3f20f8a19bf1929c"
+  },
+  "deltas": {
+    "net_rules": 634,
+    "css_rules": 3341
+  },
+  "rule_files_sha256": "",
+  "dfi": {},
+  "policy": {
+    "max_delta_regression": 200,
+    "max_count_drop_pct": 1.0,
+    "min_holdout_samples": 256,
+    "min_holdout_positive_rate_pct": 0.8,
+    "expect_dfi_shadow": true
+  }
+}

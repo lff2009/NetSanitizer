@@ -1,0 +1,108 @@
+#!/bin/sh
+# /usr/sbin/netsanitizer-subupdate —— 订阅规则定时更新
+#
+# 之前插件只有 LuCI 上的手动"更新"按钮，没有任何调度器，规则会一直停在
+# 最后一次手点的版本。本脚本由 cron 每小时触发一次，按 uci 的间隔节流：
+#   netsanitizer.main.sub_auto    1/0   总开关（默认 1）
+#   netsanitizer.main.sub_hours   小时  更新间隔（默认 12）
+#
+# 流程：为每个带 url 的订阅节拉起 rpcd 的 worker 后台下载 → 等结果落盘 →
+# 全部完成后热重载规则。失败源保留旧文件，不影响其它源。
+
+STAMP=/var/lib/netsanitizer-subupdate.last
+RESDIR=/tmp
+LOG_TAG=netsanitizer-sub
+
+log() { logger -t "$LOG_TAG" "$*" 2>/dev/null; }
+
+# 同一时刻只允许一个实例（cron 与手动触发的重叠会让两个 worker 写同一份规则文件）
+if [ -x /usr/bin/flock ]; then
+	exec 9>/var/lock/netsanitizer-subupdate.lock
+	flock -n 9 || exit 0
+fi
+
+auto=$(uci -q get netsanitizer.main.sub_auto)
+[ "$auto" = "0" ] && exit 0
+
+hours=$(uci -q get netsanitizer.main.sub_hours)
+case "$hours" in
+	''|*[!0-9]*) hours=12 ;;
+esac
+[ "$hours" -lt 1 ] && hours=1
+
+mkdir -p /var/lib
+now=$(date +%s)
+last=0
+[ -f "$STAMP" ] && last=$(cat "$STAMP" 2>/dev/null)
+case "$last" in ''|*[!0-9]*) last=0 ;; esac
+if [ "$last" -gt 0 ] && [ $((now - last)) -lt $((hours * 3600)) ]; then
+	exit 0
+fi
+
+names=$(uci show netsanitizer 2>/dev/null | sed -n 's/^netsanitizer\.\([A-Za-z0-9_]*\)\.url=.*/\1/p' | grep -v '^main$')
+[ -z "$names" ] && { log "no subscription configured"; exit 0; }
+
+started=0
+for n in $names; do
+	rm -f "$RESDIR/netsanitizer-sub-$n.res"
+	if ubus call netsanitizer subupdate "{\"name\":\"$n\"}" >/dev/null 2>&1; then
+		started=$((started + 1))
+	else
+		log "start $n failed"
+	fi
+done
+[ "$started" -eq 0 ] && { log "no worker started"; exit 1; }
+
+# worker 是 setsid 后台进程，结果写 /tmp/netsanitizer-sub-<name>.res；最多等 300s。
+i=0
+while [ "$i" -lt 60 ]; do
+	pending=0
+	for n in $names; do
+		[ -s "$RESDIR/netsanitizer-sub-$n.res" ] || pending=1
+	done
+	[ "$pending" -eq 0 ] && break
+	sleep 5
+	i=$((i + 1))
+done
+
+okn=0
+badn=0
+for n in $names; do
+	f="$RESDIR/netsanitizer-sub-$n.res"
+		# jshn 的 json_dump 是紧凑格式（{"ok":true,...}），带空格的正则永远判失败，
+		# 结果时间戳不落盘、reload 不触发，定时更新等于没生效。
+		okv=$(jsonfilter -i "$f" -e '@.ok' 2>/dev/null)
+		case "$okv" in
+		true|1)
+			lines=$(jsonfilter -i "$f" -e '@.lines' 2>/dev/null)
+			size=$(jsonfilter -i "$f" -e '@.size' 2>/dev/null)
+			case "$lines" in ''|*[!0-9]*) lines=0 ;; esac
+			case "$size" in ''|*[!0-9]*) size=0 ;; esac
+			if [ "$lines" -gt 0 ] && [ "$size" -gt 0 ]; then
+				okn=$((okn + 1))
+				log "ok $n lines=$lines size=$size"
+			else
+				badn=$((badn + 1))
+				log "empty $n lines=$lines size=$size, keep old rules"
+			fi
+			;;
+		*)
+			badn=$((badn + 1))
+			log "fail $n $(head -c 120 "$f" 2>/dev/null | tr -d '\n')"
+			;;
+		esac
+done
+
+if [ "$okn" -gt 0 ]; then
+	# 只有真的更新成功才记时间戳：全部失败时下一小时继续重试，而不是被节流压住
+	date +%s > "$STAMP"
+	if ubus call netsanitizer reload >/dev/null 2>&1; then
+		log "updated ok=$okn fail=$badn, reload requested"
+	else
+		kill -HUP $(pgrep -f 'netsanitizerd-full.a -config' | head -1) 2>/dev/null
+		log "updated ok=$okn fail=$badn, reload via HUP"
+	fi
+else
+	log "all sources failed (fail=$badn), keep old rules"
+fi
+exit 0

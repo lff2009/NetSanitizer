@@ -1,0 +1,72 @@
+#!/bin/sh
+# NetSanitizer 双槽升级：写非活动槽 -> 切 symlink -> 重启 -> 健康检查 -> 失败回滚。
+# 用法：netsanitizer-upgrade /path/to/new-netsanitizerd-full [sha256]
+set -u
+
+LINK=/usr/bin/netsanitizerd-full
+SLOT_A=/usr/bin/netsanitizerd-full.a
+SLOT_B=/usr/bin/netsanitizerd-full.b
+STATUS=/tmp/netsanitizer-18080.status
+# A/B 模式把实例 0 的状态写到 ab-0.status；健康检查必须看真实文件，
+# 否则升级会被误判失败并回滚。
+PM=$(uci get netsanitizer.main.process_mode 2>/dev/null)
+[ "$PM" = "ab" ] && STATUS=/tmp/netsanitizer-ab-0.status
+NEW="$1"
+SUM="${2:-}"
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') [upgrade] $*"; }
+
+if [ ! -f "$NEW" ]; then
+    log "missing new binary: $NEW"
+    exit 1
+fi
+if [ -n "$SUM" ]; then
+    got=$(sha256sum "$NEW" | awk '{print $1}')
+    [ "$got" = "$SUM" ] || { log "sha256 mismatch: $got != $SUM"; exit 1; }
+fi
+
+# 首次升级：把当前真实文件放进 A 槽，之后 LINK 始终是 symlink。
+if [ -L "$LINK" ]; then
+    CUR=$(readlink "$LINK")
+    case "$CUR" in
+        /*) ;;
+        *) CUR="/usr/bin/$CUR" ;;
+    esac
+else
+    cp -f "$LINK" "$SLOT_A" || exit 1
+    chmod 755 "$SLOT_A"
+    ln -sf "$SLOT_A" "$LINK"
+    CUR="$SLOT_A"
+fi
+if [ "$CUR" = "$SLOT_A" ]; then
+    NEXT="$SLOT_B"
+else
+    NEXT="$SLOT_A"
+fi
+
+TMP="$NEXT.tmp.$$"
+cp -f "$NEW" "$TMP" || { log "copy failed"; exit 1; }
+chmod 755 "$TMP"
+mv -f "$TMP" "$NEXT" || exit 1
+log "active=$CUR next=$NEXT"
+
+rm -f "$STATUS"
+/etc/init.d/netsanitizer stop >/dev/null 2>&1
+ln -sf "$NEXT" "$LINK"
+/etc/init.d/netsanitizer start >/dev/null 2>&1
+
+i=0
+while [ "$i" -lt 30 ]; do
+    sleep 1
+    if [ -f "$STATUS" ] && grep -q '"ruleset_id"' "$STATUS" 2>/dev/null; then
+        log "health ok: $STATUS"
+        exit 0
+    fi
+    i=$((i + 1))
+done
+
+log "health check failed; rolling back to $CUR"
+/etc/init.d/netsanitizer stop >/dev/null 2>&1
+ln -sf "$CUR" "$LINK"
+/etc/init.d/netsanitizer start >/dev/null 2>&1
+exit 1

@@ -1,0 +1,65 @@
+#!/bin/sh
+# 生成 /etc/netsanitizer/manifest.json：记录当前部署组件、版本、大小、mtime 和 md5。
+# 运行时机：netsanitizer 服务启动后、手工部署后。健康检查用它判断“磁盘上的组件是否被替换”。
+. /usr/share/libubox/jshn.sh
+
+OUT=/etc/netsanitizer/manifest.json
+TMP=$OUT.tmp
+
+add_component() {
+	name=$1
+	path=$2
+	[ -f "$path" ] || return 0
+	size=$(wc -c < "$path" 2>/dev/null | tr -d ' ')
+	mtime=$(stat -c %Y "$path" 2>/dev/null)
+	md5=$(md5sum "$path" 2>/dev/null | cut -d' ' -f1)
+	case "$size" in ''|*[!0-9]*) size=0 ;; esac
+	case "$mtime" in ''|*[!0-9]*) mtime=0 ;; esac
+	json_add_object
+	json_add_string name "$name"
+	json_add_string path "$path"
+	json_add_int size "${size:-0}"
+	json_add_int mtime "${mtime:-0}"
+	json_add_string md5 "$md5"
+	json_close_object
+}
+
+json_init
+json_add_string schema "netsanitizer-manifest-v1"
+json_add_string generated_at "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+json_add_string package_version "$(cat /etc/netsanitizer/version 2>/dev/null)"
+json_add_string build_commit "$(cat /etc/netsanitizer/build_commit 2>/dev/null)"
+json_add_string build_time "$(cat /etc/netsanitizer/build_time 2>/dev/null)"
+json_add_string config_md5 "$(md5sum /etc/config/netsanitizer 2>/dev/null | cut -d' ' -f1)"
+json_add_string policy_ai_md5 "$(md5sum /etc/netsanitizer/policy-ai.json 2>/dev/null | cut -d' ' -f1)"
+
+json_add_array components
+add_component "netsanitizerd-full.a" "/usr/bin/netsanitizerd-full.a"
+add_component "netsanitizerd-full.b" "/usr/bin/netsanitizerd-full.b"
+add_component "netsanitizer-dfi" "/usr/bin/netsanitizer-dfi"
+add_component "netsanitizer-dfi-sec" "/usr/bin/netsanitizer-dfi-sec"
+add_component "netsanitizer-engine" "/usr/bin/netsanitizer-engine"
+add_component "netsanitizer-flow-rs" "/usr/bin/netsanitizer-flow-rs"
+add_component "netsanitizer-flow" "/usr/bin/netsanitizer-flow"
+add_component "netsanitizer-media-tap" "/usr/bin/netsanitizer-media-tap"
+add_component "netsanitizer-ips" "/usr/bin/netsanitizer-ips"
+add_component "netsanitizer-yara" "/usr/bin/netsanitizer-yara"
+add_component "netsanitizer-policy" "/usr/bin/netsanitizer-policy"
+add_component "netsanitizer-policy-ai" "/usr/bin/netsanitizer-policy-ai"
+add_component "netsanitizer-rules-audit" "/usr/bin/netsanitizer-rules-audit"
+add_component "netsanitizer-guard" "/usr/bin/netsanitizer-guard"
+add_component "netsanitizerd-rs" "/usr/bin/netsanitizerd-rs"
+json_close_array
+
+json_add_string ruleset_id "$(jsonfilter -i /etc/netsanitizer/snapshots/rules.meta.json -e '@.ruleset_id' 2>/dev/null)"
+rules_total=$(jsonfilter -i /etc/netsanitizer/snapshots/rules.meta.json -e '@.counts.total_rules' 2>/dev/null)
+case "$rules_total" in ''|*[!0-9]*) rules_total=0 ;; esac
+json_add_int rules_total "$rules_total"
+json_add_string rules_generated_at "$(jsonfilter -i /etc/netsanitizer/snapshots/rules.meta.json -e '@.generated_at' 2>/dev/null)"
+
+json_dump > "$TMP" 2>/dev/null || {
+	rm -f "$TMP"
+	exit 1
+}
+mv "$TMP" "$OUT"
+chmod 644 "$OUT"

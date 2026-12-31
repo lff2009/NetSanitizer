@@ -1,0 +1,37 @@
+# NetSanitizer SNI 前置阻断表：TLS 握手前按精确 host 直接阻断。
+#
+# 适用场景：App 使用 HTTPDNS/自有 DNS 或证书固定，DNS 层看不到域名，
+# MITM 又因 handshake-failed 回退成原始直通。此时 URL 规则没有机会执行。
+#
+# 只允许精确 host：不支持通配符、路径、端口或 $ 修饰符。每行可以是：
+#   host.example.com
+#   ||host.example.com^
+# @@||host.example.com^   （例外，优先级高于阻断）
+#
+# 这里的 host 必须属于“高置信广告/广告素材/广告 API”，不要放入正片、
+# 图片、登录、支付、安全 SDK 等可能影响正常功能的域名。
+
+# ---- 红果/番茄广告签名与素材 CDN ----
+||p3-ad-sign.byteimg.com^
+||p6-ad-sign.byteimg.com^
+||p9-ad-sign.byteimg.com^
+||p26-orange-sign.byteimg.com^
+
+# ---- 字节系广告 API（HTTPDNS/证书固定后仍会直连） ----
+||ads0-normal-lq.zijieapi.com^
+||ads1-normal-lq.zijieapi.com^
+||ads2-normal-lq.zijieapi.com^
+||ads3-normal-lq.zijieapi.com^
+||ads4-normal-lq.zijieapi.com^
+||ads5-normal-lq.zijieapi.com^
+||ads3-normal-lf.zijieapi.com^
+||ads5-normal-lf.zijieapi.com^
+
+# ---- 红果短剧广告视频分片（只封 *-reading-ad，不封 *-reading-video） ----
+||v5-daily-cm-reading-ad.qznovelvod.com^
+||v13-reading-ad.qznovelvod.com^
+||v5-ex-reading-ad.qznovelvod.com^
+||v5-dj-reading-ad.qznovelvod.com^
+||v5-se-ex-mc-reading-ad.qznovelvod.com^
+||v5-se-gddgtc-reading-ad.qznovelvod.com^
+||v5-se-sjy-daily-reading-ad.qznovelvod.com^

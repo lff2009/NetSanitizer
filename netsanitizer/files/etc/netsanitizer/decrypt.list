@@ -1,0 +1,12 @@
+# 强制解密并过滤的域名，每行一个后缀。
+# 用于第一方域名下发广告、需要深度过滤的站点。
+# 示例：
+# ads.example.com
+# video.example.com
+# 红果视频 CDN 不能走 MITM：
+# 1) 视频 CDN 会下发 9305/4430/22443/5218 等非标端口，路由器自身发起的
+#    upstream 连接在这些端口上超时，而局域网 NAT 转发正常，表现为
+#    “第一个视频能播、后续视频打不开”。
+# 2) 客户端对视频 CDN 有证书固定风险。
+# 红果广告由 fqnovel.com API 的 disable_insert_ad set 规则和独立广告域名处理，
+# 不依赖解密视频 CDN。因此这里不再列 qznovelvod.com，改由 passthrough.list 直通。

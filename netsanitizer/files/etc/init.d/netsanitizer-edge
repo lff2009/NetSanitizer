@@ -1,0 +1,102 @@
+#!/bin/sh /etc/rc.common
+START=95
+STOP=10
+USE_PROCD=1
+
+start_service() {
+    local workers blocking mode godef="" eport h3port ups upen
+    config_load netsanitizer
+    mode=$(cat /tmp/netsanitizer-effective-mode 2>/dev/null)
+    if [ -z "$mode" ]; then
+        mode=unknown
+        logger -t netsanitizer-edge "effective mode missing; start standalone without Go fallback"
+    fi
+    config_get dns_edge main dns_listen_edge '127.0.0.1:15355'
+    config_get workers main rust_workers '0'
+    config_get blocking main rust_blocking_threads '8'
+    # 接收面分片（SO_REUSEPORT 多 listener）：0=自动（跟随 tokio worker 数，
+    # 上限 4）；H3 默认 min(2, 分片数)，QUIC 握手是 CPU 热点，多 endpoint 才能
+    # 把握手分散到多个 worker。规则集/计数器/证书缓存始终只有一份。
+    config_get shards main edge_shards '0'
+    config_get h3shards main edge_h3_shards '0'
+    # 监听端口必须与 init.d/netsanitizer 的 resolve_edge_plan + nft 目标口径一致，
+    # 否则核把连接送进 28080 而边缘在别的端口上等，表现为"起了但全无流量"。
+    config_get eport main rust_edge_port '28080'
+    config_get h3port main rust_edge_h3_port '28443'
+    case "$eport" in ''|*[!0-9]*) eport=28080 ;; esac
+    case "$h3port" in ''|*[!0-9]*) h3port=28443 ;; esac
+
+    case "$workers" in ''|*[!0-9]*) workers=0 ;; esac
+    [ "$workers" -gt 4 ] && workers=4
+    case "$blocking" in ''|*[!0-9]*) blocking=8 ;; esac
+    [ "$blocking" -lt 1 ] && blocking=8
+    [ "$blocking" -gt 64 ] && blocking=64
+    case "$shards" in ''|*[!0-9]*) shards=0 ;; esac
+    [ "$shards" -gt 8 ] && shards=8
+    case "$h3shards" in ''|*[!0-9]*) h3shards=0 ;; esac
+    [ "$h3shards" -gt 8 ] && h3shards=8
+
+    # 只有 dual+both（effective=rust）才把 Rust 不能安全解密的连接递给 Go；
+    # rust-solo / rust-standby 没有 Go 回退解密面。
+    [ "$mode" = "rust" ] && godef="--go-fallback /tmp/netsanitizer-go-fd.sock --go-decrypt /etc/netsanitizer/go-decrypt.list"
+
+    # 上游代理总开关：关闭时边缘必须直连回源，不能沿用残留的代理地址。
+    config_get ups main upstream_proxy ''
+    config_get_bool upen main upstream_proxy_enable 0
+    config_get_bool asd main app_scope_drop 1
+    config_get_bool rjp main rust_jsonprune 1
+    # 代理故障时回退直连（与 Go 的 upstream_fallback 同口径，默认开）：
+    # 坏代理不能表现为"网页全挂"。
+    config_get_bool ufb main upstream_fallback 1
+    uparg=""
+    if [ "$upen" = "1" ] && [ -n "$ups" ]; then
+        uparg="--upstream $ups"
+    fi
+
+    # 多进程实例（与 Go 的 -instances 同口径）：每个实例一个进程、同端口
+    # SO_REUSEPORT，内核按四元组分流。代价是规则集/证书缓存每进程一份，
+    # 所以默认 1；内存 >=4GB 且握手是瓶颈时再开到 2。
+    config_get rinst main rust_instances '1'
+    case "$rinst" in ''|*[!0-9]*) rinst=1 ;; esac
+    [ "$rinst" -lt 1 ] && rinst=1
+    [ "$rinst" -gt 4 ] && rinst=4
+    if [ "$rinst" -gt 1 ]; then
+        # 多进程时每个进程默认只留 1 个 listener：总接收面等于进程数，
+        # 避免 2 进程 × 4 分片 = 8 个 socket 在连接洪峰时摊薄内核哈希效果。
+        [ "$shards" = 0 ] && shards=1
+        [ "$h3shards" = 0 ] && h3shards=1
+    fi
+
+    i=0
+    while [ "$i" -lt "$rinst" ]; do
+        if [ "$rinst" = "1" ]; then
+            stf="/tmp/netsanitizer-$eport.status"
+            aggarg=""
+            dnsarg="--dns-listen '$dns_edge'"
+            maparg=""
+        elif [ "$i" = "0" ]; then
+            # 实例 0 负责写聚合状态 + 绑 DNS（15355 只能有一个进程持有）。
+            stf="/tmp/netsanitizer-$eport.status.0"
+            aggarg="--status-aggregate /tmp/netsanitizer-$eport.status"
+            dnsarg="--dns-listen '$dns_edge'"
+            maparg=""
+        else
+            # 其余实例不绑 DNS，也不写 host->IP 映射（由实例 0 单写）。
+            stf="/tmp/netsanitizer-$eport.status.$i"
+            aggarg=""
+            dnsarg="--dns-listen off"
+            maparg="--dns-map /tmp/netsanitizer-dns-map.$i.json"
+        fi
+        procd_open_instance "edge$i"
+        procd_set_param command /bin/sh -c "NETSANITIZER_TOKIO_WORKERS='$workers' NETSANITIZER_BLOCKING_THREADS='$blocking' NETSANITIZER_APP_SCOPE_DROP='$asd' NETSANITIZER_RUST_JSONPRUNE='$rjp' NETSANITIZER_UPSTREAM_FALLBACK='$ufb' exec /usr/bin/netsanitizer-edge --listen '[::]:$eport' --h3-listen '[::]:$h3port' --shards '$shards' --h3-shards '$h3shards' --instance $i --instances $rinst --status $stf $aggarg $dnsarg $maparg --ca-dir /etc/netsanitizer/certs --rules /etc/netsanitizer/rules.d --engine-socket /tmp/netsanitizer-engine.sock --go-action-socket /tmp/netsanitizer-goact.sock $godef $uparg --passthrough /etc/netsanitizer/passthrough.list --dns-mode force"
+        procd_set_param respawn 3600 5 5
+        # 透明代理要同时持有大量客户端连接 + 上游连接 + H3 QUIC socket，
+        # 默认软上限 1024 会在突发并发时直接打满，表现为 “No file descriptors
+        # available (os error 24)” 后所有回源失败（2026-12-26 实测）。
+        procd_set_param limits nofile="65536 65536"
+        procd_set_param stderr 1
+        procd_set_param stdout 1
+        procd_close_instance
+        i=$((i + 1))
+    done
+}

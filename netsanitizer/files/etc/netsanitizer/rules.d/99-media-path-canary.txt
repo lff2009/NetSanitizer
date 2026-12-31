@@ -1,0 +1,22 @@
+# 红果视频 CDN 的广告路径 canary（不封 host，只封明确广告路径）
+# 目的：HTTPS 视频流无法被 media-tap 直接解码时，先用 URL path 兜底；
+# 只匹配 /ad/ /ads/ /adv/ /promotion/，正常 /video/tos/ 正片继续放行。
+# 已观测 host 使用精确 host+path（避免 host 通配在 URL 层不生效）。
+||v95-se-zjwztc-reading-videocdn.qznovelvod.com/ad/
+||v95-se-zjwztc-reading-videocdn.qznovelvod.com/ads/
+||v95-se-zjwztc-reading-videocdn.qznovelvod.com/adv/
+||v95-se-zjwztc-reading-videocdn.qznovelvod.com/promotion/
+# v95 家族（video-a / videocdn / 后续滚动后缀）用 host 通配，SmartDecrypt 会因
+# 这条规则强制解密，再由 Rust 自动派生的正则命中广告路径；正片路径不封。
+||v95-*-reading-video*.qznovelvod.com/ad/
+||v95-*-reading-video*.qznovelvod.com/ads/
+||v95-*-reading-video*.qznovelvod.com/adv/
+||v95-*-reading-video*.qznovelvod.com/promotion/
+# v5-ex-reading-video-a 的精确 host 兜底；原有的 99-hongguo 里也有同类规则。
+||v5-ex-reading-video-a.qznovelvod.com/ad/
+||v5-ex-reading-video-a.qznovelvod.com/ads/
+||v5-ex-reading-video-a.qznovelvod.com/adv/
+||v5-ex-reading-video-a.qznovelvod.com/promotion/
+# 其他 v*-reading-video / v*-reading-videocdn 的 qznovelvod 视频 CDN：
+# 用一条完整 URL 正则只拦广告路径，不做 host 整域封禁，正片 /video/tos/ 保持放行。
+/^https?:\/\/v[a-z0-9_-]+-reading-(?:video|videocdn)[a-z0-9_.-]*\.qznovelvod\.com\/[^?#]*\/(?:ad|ads|adv|promotion)\//

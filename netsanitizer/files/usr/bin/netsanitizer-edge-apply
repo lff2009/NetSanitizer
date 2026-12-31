@@ -1,0 +1,48 @@
+#!/bin/sh
+# netsanitizer-edge-apply：边缘故障切换入口（netsanitizer-edge-supervisor 的 --switch-cmd）。
+# 调用约定：netsanitizer-edge-apply <go|rust> <tcp> <h3> <dns>
+#
+# 语义约定（重要）：
+#   - 切到 go 是“故障接管”，不改用户的 edge_owner，而是打上 uci 标记
+#     netsanitizer.main.edge_failover=go；init.d/netsanitizer 见到该标记就把网络边缘交给 Go，
+#     同时把引擎形态降到 shadow（Go 主 + Rust 异步对拍），避免 Go 边缘每请求还要
+#     等已故障的 Rust 引擎 150ms 超时。用户意图（edge_owner）保持原样。
+#   - 切回 rust 只是清掉该标记，用户原配置原样恢复。
+#   - 切换期间写 /tmp/netsanitizer-edge-switching：init.d/netsanitizer 的 stop_service 见到它
+#     就不还原 dnsmasq 上游，避免 restart 期间出现“无过滤 DNS”窗口。
+#   - restart 放后台（restart 会停掉调用者 supervisor 自身），切换是否真的生效由
+#     supervisor 重启后的端到端自检判定，失败会自动回滚。
+set -e
+backend="$1"
+tcp="$2"
+h3="$3"
+dns="$4"
+[ -z "$backend" ] && {
+	echo "usage: netsanitizer-edge-apply <go|rust> <tcp> <h3> <dns>" >&2
+	exit 1
+}
+case "$backend" in
+	go|rust) ;;
+	*) echo "invalid backend: $backend" >&2; exit 1 ;;
+esac
+if [ "$backend" = "rust" ] && [ ! -x /usr/bin/netsanitizer-edge ]; then
+	echo "netsanitizer-edge binary missing; refuse rust switch" >&2
+	exit 1
+fi
+
+# 切换中标记：带时间戳，init 侧只认 180s 内的标记，避免异常退出后永久跳过还原。
+date +%s > /tmp/netsanitizer-edge-switching
+
+if [ "$backend" = "go" ]; then
+	uci -q set netsanitizer.main.edge_failover='go' || exit 1
+	logger -t netsanitizer-edge-apply "failover -> go (edge_owner untouched) tcp=$tcp h3=$h3 dns=$dns"
+else
+	uci -q delete netsanitizer.main.edge_failover 2>/dev/null || true
+	logger -t netsanitizer-edge-apply "failover cleared -> rust tcp=$tcp h3=$h3 dns=$dns"
+fi
+uci -q commit netsanitizer || exit 1
+echo "$backend" > /tmp/netsanitizer-edge-active
+# 重启会连带停掉 supervisor 自身（stop_service 顺序），所以放到后台，
+# 本进程先以 0 退出；新 supervisor 起来后做端到端自检并决定是否回滚。
+/etc/init.d/netsanitizer restart >/tmp/netsanitizer-edge-apply-restart.log 2>&1 &
+exit 0

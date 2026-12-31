@@ -1,0 +1,115 @@
+#!/bin/sh
+
+mkdir -p /etc/netsanitizer/certs /etc/netsanitizer/cache /etc/netsanitizer/rules.d /etc/netsanitizer/snapshots /etc/netsanitizer/backup /etc/netsanitizer/dns-only
+[ -f /etc/netsanitizer/passthrough.list ] || touch /etc/netsanitizer/passthrough.list
+[ -f /etc/netsanitizer/decrypt.list ] || touch /etc/netsanitizer/decrypt.list
+[ -f /etc/netsanitizer/rules.d/99-custom.txt ] || touch /etc/netsanitizer/rules.d/99-custom.txt
+
+chmod 700 /etc/netsanitizer /etc/netsanitizer/certs 2>/dev/null
+chmod 600 /etc/netsanitizer/certs/ca.key 2>/dev/null
+
+# 内置默认规则源（远程订阅）。用户可在“规则订阅”页逐条删减或关闭。
+add_src() {
+	slug="$1"; sname="$2"; url="$3"; en="${4:-1}"
+	[ -n "$(uci -q get "netsanitizer.$slug")" ] && return 0
+	uci set "netsanitizer.$slug=source"
+	uci set "netsanitizer.$slug.label=$sname"
+	uci set "netsanitizer.$slug.kind=remote"
+	uci set "netsanitizer.$slug.url=$url"
+	uci set "netsanitizer.$slug.path=none"
+	uci set "netsanitizer.$slug.refresh=24h"
+	uci set "netsanitizer.$slug.enabled=$en"
+}
+
+add_src adguard_mobile_ads "adguard" "https://filters.adtidy.org/extension/ublock/filters/224.txt"
+add_src chengfeng_rule "乘风规则" "https://cdn.jsdelivr.net/gh/xinggsf/Adblock-Plus-Rule@master/rule.txt"
+add_src chengfeng_video "乘风视频" "https://cdn.jsdelivr.net/gh/xinggsf/Adblock-Plus-Rule@master/mv.txt"
+add_src anti_ad "anti-ad" "https://cdn.jsdelivr.net/gh/privacy-protection-tools/anti-AD@master/anti-ad-easylist.txt"
+add_src adblock_plus "adblock" "https://cdn.jsdelivr.net/gh/uniartisan/adblock_list/adblock_plus.txt"
+add_src adguard_mobile "AdGuardFilters" "https://fastly.jsdelivr.net/gh/AdguardTeam/FiltersRegistry@master/filters/filter_11_Mobile/filter.txt"
+add_src adguard_spyware "AdGuardSpyware" "https://filters.adtidy.org/extension/ublock/filters/3.txt" 0
+add_src adguard_base "adguard base" "https://filters.adtidy.org/extension/ublock/filters/2.txt"
+
+# spyware/追踪类源默认只走 DNS 层（dns_only=1）：五十多万条域名如果同时进
+# HTTP 规则集，Go 域名表和 Rust 规则集要各背一份，是常驻内存的最大头；
+# 放在 dns-only 目录里仍然参与 DNS 前置阻断，拦截效果不变。
+[ -n "$(uci -q get netsanitizer.adguard_spyware.dns_only)" ] || uci set netsanitizer.adguard_spyware.dns_only='1'
+
+# 内容层过滤（第二引擎）默认开启，只对 B 站生效
+[ -n "$(uci -q get netsanitizer.main.semantic)" ] || uci set netsanitizer.main.semantic='1'
+[ -n "$(uci -q get netsanitizer.main.semantic_sites)" ] || uci set netsanitizer.main.semantic_sites='bilibili.com'
+# HLS 清单过滤默认开启；直播清单默认跳过分片删除，避免破坏直播。
+[ -n "$(uci -q get netsanitizer.main.hls_filter)" ] || uci set netsanitizer.main.hls_filter='1'
+[ -n "$(uci -q get netsanitizer.main.hls_skip_live)" ] || uci set netsanitizer.main.hls_skip_live='1'
+[ -n "$(uci -q get netsanitizer.main.engine_mode)" ] || uci set netsanitizer.main.engine_mode='go'
+# 新设置页的两维部署选项；旧配置按 engine_mode 折算，保持升级前后行为一致。
+if [ -z "$(uci -q get netsanitizer.main.arch_mode)" ]; then
+	case "$(uci -q get netsanitizer.main.engine_mode)" in
+		rust|shadow|dual) uci set netsanitizer.main.arch_mode='dual' ;;
+		*) uci set netsanitizer.main.arch_mode='single' ;;
+	esac
+fi
+if [ -z "$(uci -q get netsanitizer.main.engine_choice)" ]; then
+	case "$(uci -q get netsanitizer.main.engine_mode)" in
+		rust|dual) uci set netsanitizer.main.engine_choice='both' ;;
+		*) uci set netsanitizer.main.engine_choice='go' ;;
+	esac
+fi
+[ -n "$(uci -q get netsanitizer.main.engine_bin)" ] || uci set netsanitizer.main.engine_bin='/usr/bin/netsanitizer-engine'
+[ -n "$(uci -q get netsanitizer.main.engine_rules_dir)" ] || uci set netsanitizer.main.engine_rules_dir='/etc/netsanitizer/rules.d'
+[ -n "$(uci -q get netsanitizer.main.engine_timeout_ms)" ] || uci set netsanitizer.main.engine_timeout_ms='500'
+[ -n "$(uci -q get netsanitizer.main.engine_primary_timeout_ms)" ] || uci set netsanitizer.main.engine_primary_timeout_ms='250'
+[ -n "$(uci -q get netsanitizer.main.engine_start_timeout_ms)" ] || uci set netsanitizer.main.engine_start_timeout_ms='15000'
+[ -n "$(uci -q get netsanitizer.main.engine_shadow_log)" ] || uci set netsanitizer.main.engine_shadow_log='/tmp/netsanitizer-shadow.jsonl'
+[ -n "$(uci -q get netsanitizer.main.engine_shadow_sample)" ] || uci set netsanitizer.main.engine_shadow_sample='1'
+
+# 概览统计保留天数（7-30 天，跨重启保留）
+[ -n "$(uci -q get netsanitizer.main.stats_days)" ] || uci set netsanitizer.main.stats_days='30'
+# 上游代理总开关：关闭后保留地址但不使用，全部回源直连
+[ -n "$(uci -q get netsanitizer.main.upstream_proxy_enable)" ] || uci set netsanitizer.main.upstream_proxy_enable='1'
+# 按目标 IP 归属选择上游：国内直连、国外走代理；默认关闭，保持升级前全量代理行为。
+[ -n "$(uci -q get netsanitizer.main.upstream_ip_route)" ] || uci set netsanitizer.main.upstream_ip_route='0'
+[ -n "$(uci -q get netsanitizer.main.upstream_cn_file)" ] || uci set netsanitizer.main.upstream_cn_file='/etc/netsanitizer/cn_ip.txt'
+# TLS 握手前精确 host 阻断；只接受精确 host，用于 HTTPDNS/证书固定 App。
+[ -n "$(uci -q get netsanitizer.main.sni_block)" ] || uci set netsanitizer.main.sni_block='1'
+[ -n "$(uci -q get netsanitizer.main.sni_block_file)" ] || uci set netsanitizer.main.sni_block_file='/etc/netsanitizer/sni_block.txt'
+
+# 页面引擎影子模式风险线；只影响单站 enable，不改 URL/DFI 全局决策
+[ -n "$(uci -q get netsanitizer.main.page_auto_enforce)" ] || uci set netsanitizer.main.page_auto_enforce='1'
+[ -n "$(uci -q get netsanitizer.main.page_enforce_score)" ] || uci set netsanitizer.main.page_enforce_score='6'
+[ -n "$(uci -q get netsanitizer.main.page_enforce_window)" ] || uci set netsanitizer.main.page_enforce_window='600'
+
+# 订阅规则定时更新（每小时由 cron 触发，脚本内部按 sub_hours 节流）
+[ -n "$(uci -q get netsanitizer.main.sub_auto)" ] || uci set netsanitizer.main.sub_auto='1'
+[ -n "$(uci -q get netsanitizer.main.sub_hours)" ] || uci set netsanitizer.main.sub_hours='12'
+# 订阅下载路径：auto=直连与本机上游代理各测一次取更快者
+[ -n "$(uci -q get netsanitizer.main.sub_path)" ] || uci set netsanitizer.main.sub_path='auto'
+
+# 页面助手唤起快捷键（修饰键+主键，例如 Alt+A、Ctrl+Shift+K）
+[ -n "$(uci -q get netsanitizer.main.assistant_hotkey)" ] || uci set netsanitizer.main.assistant_hotkey='Alt+A'
+# 页面助手总开关显式落盘，保证 LuCI 里 depends 字段可见
+[ -n "$(uci -q get netsanitizer.main.assistant)" ] || uci set netsanitizer.main.assistant='1'
+
+uci commit netsanitizer
+
+# 安装订阅定时更新任务（幂等：已存在同名列则跳过）
+if [ -x /usr/sbin/netsanitizer-subupdate ]; then
+	CRON=/etc/crontabs/root
+	touch "$CRON"
+	grep -q 'netsanitizer-subupdate' "$CRON" 2>/dev/null || \
+		echo '17 * * * * /usr/sbin/netsanitizer-subupdate' >> "$CRON"
+	/etc/init.d/cron enable 2>/dev/null
+	/etc/init.d/cron restart 2>/dev/null
+fi
+
+# IPS 默认值：公共情报只做入站拦截，出站阻断留给行为封禁；落表前有熔断。
+uci -q get netsanitizer.main.ips_list_block_outbound >/dev/null 2>&1 || \
+	uci -q set netsanitizer.main.ips_list_block_outbound='0'
+uci -q get netsanitizer.main.ips_ban_outbound >/dev/null 2>&1 || \
+	uci -q set netsanitizer.main.ips_ban_outbound='0'
+uci -q get netsanitizer.main.ips_max_nft_elements >/dev/null 2>&1 || \
+	uci -q set netsanitizer.main.ips_max_nft_elements='60000'
+uci -q commit netsanitizer
+
+exit 0
+

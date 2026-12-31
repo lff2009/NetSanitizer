@@ -1,0 +1,13 @@
+# 观察规则（shadow）：只记录命中，不阻断、不改写、不进入 Go/Rust 匹配引擎。
+#
+# 目标：红果短剧广告素材与正片共用 v*-reading-video*.qznovelvod.com 和
+# /video/tos/ 路径，无法按 host 或 /ad/ 路径区分。这里先按 20:44:27 观测到
+# 的广告素材特征做高置信观察，确认不会命中正片后再人工晋级为正式规则。
+#
+# 格式：名称<TAB>host正则<TAB>路径包含<TAB>查询条件(k=v;k=v，"-" 表示不限)
+#
+# 广告素材：tos-cn-v-0f0753 桶 + eid=45056 + er=0 + ds=3
+# 正片样本：tos-cn-v-6fcc8e 桶 + er=1 + ds=6，不会命中本规则。
+hongguo-ad-bucket-v0f0753-strong	^v[0-9a-z_-]+-reading-video[a-z0-9_.-]*\.qznovelvod\.com$	/video/tos/cn/tos-cn-v-0f0753/	eid=45056;er=0;ds=3
+# 桶级观察：只记录所有 tos-cn-v-0f0753 请求，用于判断该桶是否广告专用。
+hongguo-ad-bucket-v0f0753	^v[0-9a-z_-]+-reading-video[a-z0-9_.-]*\.qznovelvod\.com$	/video/tos/cn/tos-cn-v-0f0753/	-

@@ -1,0 +1,108 @@
+{
+	"admin/services/netsanitizer": {
+		"title": "NetSanitizer",
+		"order": 30,
+		"action": {
+			"type": "firstchild"
+		}
+	},
+	"admin/services/netsanitizer/overview-100": {
+		"title": "概览",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "netsanitizer/overview-100",
+			"version": "115-202612312136"
+		}
+	},
+	"admin/services/netsanitizer/settings-100": {
+		"title": "基本设置",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "netsanitizer/settings-101",
+			"version": "115-202612312136"
+		}
+	},
+	"admin/services/netsanitizer/pageguard-100": {
+		"title": "页面引擎",
+		"order": 2.5,
+		"action": {
+			"type": "view",
+			"path": "netsanitizer/pageguard-100",
+			"version": "115-202612312136"
+		}
+	},
+	"admin/services/netsanitizer/decrypt-100": {
+		"title": "解密策略",
+		"order": 3,
+		"action": {
+			"type": "view",
+			"path": "netsanitizer/decrypt-100",
+			"version": "115-202612312136"
+		}
+	},
+	"admin/services/netsanitizer/subscriptions": {
+		"title": "规则订阅",
+		"order": 4,
+		"action": {
+			"type": "view",
+			"path": "netsanitizer/subscriptions",
+			"version": "115-202612312136"
+		}
+	},
+	"admin/services/netsanitizer/certificate": {
+		"title": "证书管理",
+		"order": 5,
+		"action": {
+			"type": "view",
+			"path": "netsanitizer/certificate",
+			"version": "115-202612312136"
+		}
+	},
+	"admin/services/netsanitizer/diagnostics": {
+		"title": "诊断中心",
+		"order": 7,
+		"action": {
+			"type": "view",
+			"path": "netsanitizer/diagnostics",
+			"version": "115-202612312136"
+		}
+	},
+	"admin/services/netsanitizer/components": {
+		"title": "组件控制",
+		"order": 6,
+		"action": {
+			"type": "view",
+			"path": "netsanitizer/components",
+			"version": "115-202612312136"
+		}
+	},
+	"admin/services/netsanitizer/logs": {
+		"title": "运行日志",
+		"order": 8,
+		"action": {
+			"type": "view",
+			"path": "netsanitizer/logs",
+			"version": "115-202612312136"
+		}
+	},
+	"admin/services/netsanitizer/guard": {
+		"title": "TCP 阻断",
+		"order": 9,
+		"action": {
+			"type": "view",
+			"path": "netsanitizer/guard",
+			"version": "115-202612312136"
+		}
+	},
+	"admin/services/netsanitizer/policy": {
+		"title": "策略候选",
+		"order": 2.7,
+		"action": {
+			"type": "view",
+			"path": "netsanitizer/policy",
+			"version": "115-202612312136"
+		}
+	}
+}

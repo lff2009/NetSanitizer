@@ -1,0 +1,8 @@
+! 基础设施白名单：避免 DNS/浏览器引导域名被整域阻断造成解析回退或服务异常。
+! dns.alidns.com 是 DoH/DoT 引导入口；放行后 DNS 过滤仍由 53 端口透明拦截负责。
+@@||dns.alidns.com^
+@@||dns.weixin.qq.com.cn^
+@@||clientservices.googleapis.com^
+! 红果/番茄内容 CDN：广告素材和正片同域，公开规则明确按 App 放行；
+! 这里加全局例外，避免通配 host 规则把它误封导致正片卡顿。
+@@||lf-sourcecdn-tos.bytegecko.com^

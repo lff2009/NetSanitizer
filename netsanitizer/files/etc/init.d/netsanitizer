@@ -1,0 +1,1443 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+USE_PROCD=1
+EXTRA_COMMANDS="dfi_save"
+EXTRA_HELP="	dfi_save	把 DFI 学习状态（模型/自适应阈值/基线）同步到 /etc"
+
+LOG=/var/log/netsanitizer-init.log
+
+# 双槽发布：/usr/bin/netsanitizerd-full 是 symlink，指向 .a 或 .b。
+# 启动时解析一次；损坏槽由 netsanitizer-upgrade 回滚，不在这里猜。
+ACTIVE_BIN=/usr/bin/netsanitizerd-full
+if [ -L "$ACTIVE_BIN" ]; then
+	t=$(readlink "$ACTIVE_BIN")
+	case "$t" in
+		/*) [ -x "$t" ] && ACTIVE_BIN="$t" ;;
+		*)  [ -x "/usr/bin/$t" ] && ACTIVE_BIN="/usr/bin/$t" ;;
+	esac
+fi
+# 打包/手工解压时可能没有 netsanitizerd-full 这个 symlink，只有 A/B 两个槽文件，
+# 这里按顺序兜底，避免所有 start_* 都退到 /usr/bin/netsanitizerd 甚至直接失败。
+[ -x "$ACTIVE_BIN" ] || ACTIVE_BIN=/usr/bin/netsanitizerd-full.a
+[ -x "$ACTIVE_BIN" ] || ACTIVE_BIN=/usr/bin/netsanitizerd
+
+log() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') [init] $*" >> "$LOG"
+}
+
+# rc.common 用 flock 持锁 /tmp/lock/procd_<name>.lock（fd 1000）来串行化 start/stop。
+# start_service 里派生出去的后台子壳（DNS 就绪等待、dfi_save 循环、异步体检）会把这个
+# fd 一起继承走：子壳只要长期存活，flock 就永远不释放，之后每次 stop/restart 都卡在
+# flock 上排队，表现为「LuCI 里关掉服务、进程还在跑，再点启用也没任何反应」。
+# 因此所有会脱离 start_service 生命周期的子壳，派生第一步先关掉这个锁 fd。
+detach_procd_lock() {
+	local f
+	for f in /proc/$$/fd/*; do
+		case "$(readlink "$f" 2>/dev/null)" in
+			*/lock/procd_*.lock|*/locks/procd_*.lock)
+				eval "exec ${f##*/}>&-" 2>/dev/null
+				;;
+		esac
+	done
+}
+
+# 路由器没有 logrotate；启动时把超过 8MB 的 NetSanitizer 日志轮转一次，
+# 只保留一个 .1，避免 DNS 被高频轮询时把 overlay 写满。
+# 路由器没有 logrotate；启动时把超限日志轮转，保留 5 份压缩历史。
+# 单份上限按日志类型区分，避免 /tmp/log 与 guard.jsonl 无限增长。
+rotate_one() {
+	local f="$1" max="$2" sz i
+	[ -f "$f" ] || return 0
+	sz=$(wc -c < "$f" 2>/dev/null)
+	[ -n "$sz" ] || return 0
+	[ "$sz" -gt "$max" ] || return 0
+	i=4
+	while [ "$i" -ge 1 ]; do
+		[ -f "$f.$i.gz" ] && mv -f "$f.$i.gz" "$f.$((i + 1)).gz"
+		i=$((i - 1))
+	done
+	rm -f "$f.5.gz"
+	if ! gzip -c "$f" > "$f.1.gz" 2>/dev/null; then
+		cp "$f" "$f.1" 2>/dev/null
+	fi
+	: > "$f"
+}
+
+rotate_logs() {
+	local f
+	for f in /var/log/netsanitizer.log /var/log/netsanitizer-flow.log /var/log/netsanitizer-dfi.log /var/log/netsanitizer-ips.log /var/log/netsanitizer-yara.log "$LOG"; do
+		rotate_one "$f" $((8 * 1024 * 1024))
+	done
+	rotate_one /tmp/netsanitizer-guard/guard.jsonl $((16 * 1024 * 1024))
+	rotate_one /tmp/netsanitizer-latent-samples.jsonl $((32 * 1024 * 1024))
+}
+
+# /tmp 是 tmpfs，编译缓存和旧安装包会挤占 DFI/媒体队列的空间。
+# 只清明确的构建产物与超过 2 天的旧发布备份，运行时目录
+# (/tmp/netsanitizer-flow、/tmp/netsanitizer-dfi、/tmp/netsanitizer-media、/tmp/netsanitizer-guard)
+# 一律不碰。
+cleanup_tmp() {
+	rm -rf /tmp/gocache /tmp/go /tmp/third_party /tmp/thirdparty.tgz /tmp/go.tgz 2>/dev/null
+	rm -f /tmp/t1.apk /tmp/a101*.apk /tmp/netsanitizer-1.0.1-r1.apk /tmp/netsanitizer_1.0.1-r1_x86_64.ipk 2>/dev/null
+	find /tmp -maxdepth 1 -type d \( -name 'netsan-*' -o -name 'r1??' -o -name 'netsanitizerd-p*' -o -name 'netsanitizer-yara-p*' \) -mtime +2 -exec rm -rf {} \; 2>/dev/null
+	# 旧版本残留的大文件；保留最近 2 天的，避免误删正在拷入的包。
+	find /tmp -maxdepth 1 -type f \( -name '*.apk' -o -name '*.ipk' -o -name '*.tgz' \) -mtime +2 -delete 2>/dev/null
+}
+
+port_of() {
+	local addr="$1"
+	case "$addr" in
+		*"]:"*) echo "${addr##*]:}" ;;
+		*:*:*)  echo "18080" ;;
+		*:*)    echo "${addr##*:}" ;;
+		*)      echo "18080" ;;
+	esac
+}
+
+# 生成实例端口列表：main.listen + 自动/显式实例数
+build_ports() {
+	local listen n base p i auto mem
+	auto=0
+	mem=$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null)
+	config_get listen main listen '0.0.0.0:18080'
+	base=$(port_of "$listen")
+	case "$base" in ''|*[!0-9]*) base=18080 ;; esac
+	config_get n main instances '0'
+	case "$n" in ''|*[!0-9]*) n=0 ;; esac
+	# A/B 模式固定两实例两端口：否则两个进程都监听同一端口，只能靠
+	# SO_REUSEPORT 的内核四元组哈希分流，长连接/大客户端会把比例拉成 2:1。
+	config_get pm main process_mode 'multi'
+	if [ "$pm" = "ab" ]; then
+		n=2
+	fi
+	if [ "$n" -le 0 ]; then
+		auto=1
+		# 路由器通常没有 nproc；直接读 /proc/cpuinfo 统计逻辑核
+		n=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)
+		if [ -z "$n" ] || [ "$n" -le 0 ]; then n=1; fi
+	fi
+	# 自动模式按内存封顶：4GB 设备单实例热重载峰值约 1.3GB、常驻 0.6–0.7GB，
+	# 上限压到 2 保证重建快照时有余量；显式设置由用户自行承担 OOM 风险。
+	if [ "$auto" = "1" ]; then
+		local max=4
+		if [ -n "$mem" ] && [ "$mem" -lt 6291456 ]; then max=2; fi
+		[ "$n" -gt "$max" ] && n=$max
+	fi
+	# Rust 主模式每个实例都会常驻一个约 550MB 的 sidecar。以前在 8GB 设备上
+	# 固定单实例；现在内存预算允许时最多放 2 个（A/B 或按客户端分片），
+	# 再往上加只会增加规则副本和 GC，不会增加 4 核吞吐。
+	local emode="$EFFECTIVE_MODE"
+	if [ "$emode" = "rust" ] || [ "$emode" = "rust-standby" ] || [ "$emode" = "rust-solo" ]; then
+		if [ "$n" -gt 2 ]; then
+			log "deploy=$emode caps instances=2 (was $n)"
+			n=2
+		fi
+		# 自动模式不为 Rust 主动开双实例（sidecar 内存代价高）；要 2 实例需在
+		# UCI 里显式 instances=2，再受总内存下限约束。
+		if [ "$auto" = "1" ] && [ "$n" -gt 1 ]; then
+			log "deploy=$emode auto keeps instances=1 (set instances=2 to opt in)"
+			n=1
+		fi
+		if [ "$n" -gt 1 ] && [ "$mem" -lt 6291456 ]; then
+			log "deploy=$emode on $((mem/1024))MB RAM forces instances=1"
+			n=1
+		fi
+	fi
+	PORTS=""
+	i=0
+	while [ "$i" -lt "$n" ]; do
+		PORTS="$PORTS $((base + i))"
+		i=$((i + 1))
+	done
+	PORTS=$(echo $PORTS)
+}
+
+count_ports() {
+	echo $PORTS | wc -w
+}
+
+# resolve_edge_plan：决定本次启动"网络边缘"归谁（go|rust），并给出核上要用的
+# 目标端口。必须在 apply_firewall 之前调用：nft 的 tproxy/H3 redirect 目标、
+# dnsmasq 的上游端口都要跟着边缘归属走。否则核上把新连接送进 Go 的 18080，
+# 而 Rust 边缘在 28080 上等连接，表现为"配置=rust、实际流量全进 Go"的静默无效。
+# 输出：EDGE_KIND、EDGE_TCP_PORT、EDGE_H3_PORT、EDGE_DNS_PORT，
+# 并写 /tmp/netsanitizer-edge-active（前端/诊断据此显示实际边缘）。
+resolve_edge_plan() {
+	local owner dns_edge pm q b failover
+	config_get owner main edge_owner 'auto'
+	config_get failover main edge_failover '0'
+	config_get EDGE_TCP_PORT main rust_edge_port '28080'
+	config_get EDGE_H3_PORT main rust_edge_h3_port '28443'
+	config_get dns_edge main dns_listen_edge '127.0.0.1:15355'
+	EDGE_DNS_PORT=${dns_edge##*:}
+	case "$EDGE_TCP_PORT" in ''|*[!0-9]*) EDGE_TCP_PORT=28080 ;; esac
+	case "$EDGE_H3_PORT" in ''|*[!0-9]*) EDGE_H3_PORT=28443 ;; esac
+	case "$EDGE_DNS_PORT" in ''|*[!0-9]*) EDGE_DNS_PORT=15355 ;; esac
+	# 端口不能和 Go 实例 / QUIC / DNS 端口撞车：撞车时两个进程抢同一端口，
+	# 表面"起了"实际互斥，容易出现一半流量解密失败。撞了直接回落 Go 边缘。
+	config_get q main quic_port '18443'
+	case "$q" in ''|*[!0-9]*) q=18443 ;; esac
+	config_get dns_edge_main main dns_listen '127.0.0.1:15353'
+	dns_edge_main=${dns_edge_main##*:}
+	case "$dns_edge_main" in ''|*[!0-9]*) dns_edge_main=15353 ;; esac
+	pm=go
+	if [ "$owner" != "go" ]; then
+		if [ "$failover" = "go" ]; then
+			log "edge failover active (edge_failover=go): routing edge to go until failover is cleared"
+		elif [ ! -x /usr/bin/netsanitizer-edge ]; then
+			log "edge_owner=$owner but /usr/bin/netsanitizer-edge missing; falling back to go edge"
+		elif [ ! -x /etc/init.d/netsanitizer-edge ]; then
+			log "edge_owner=$owner but /etc/init.d/netsanitizer-edge missing; falling back to go edge"
+		else
+			case "$EFFECTIVE_MODE" in
+				rust|rust-standby|rust-solo) pm=rust ;;
+			esac
+		fi
+	fi
+	EDGE_KIND=$pm
+	if [ "$EDGE_KIND" = "rust" ]; then
+		for b in $PORTS; do
+			if [ "$b" = "$EDGE_TCP_PORT" ]; then
+				log "rust edge tcp port $EDGE_TCP_PORT collides with go instance port; falling back to go edge"
+				EDGE_KIND=go
+			fi
+		done
+		[ "$EDGE_H3_PORT" = "$q" ] && {
+			log "rust edge h3 port $EDGE_H3_PORT collides with quic_port; falling back to go edge"
+			EDGE_KIND=go
+		}
+		[ "$EDGE_DNS_PORT" = "$dns_edge_main" ] && {
+			log "rust edge dns port $EDGE_DNS_PORT collides with dns_listen; falling back to go edge"
+			EDGE_KIND=go
+		}
+	fi
+	echo "$EDGE_KIND" > /tmp/netsanitizer-edge-active
+	if [ "$EDGE_KIND" = "rust" ]; then
+		echo rust > /etc/netsanitizer-edge-mode
+	else
+		echo go > /etc/netsanitizer-edge-mode
+	fi
+	log "edge plan: kind=$EDGE_KIND tcp=$EDGE_TCP_PORT h3=$EDGE_H3_PORT dns=$EDGE_DNS_PORT owner=$owner effective=$EFFECTIVE_MODE"
+}
+
+# 设置页的两维选择：架构（single/dual）+ 引擎（go/rust/both）。
+# 折算成 5 个运行形态，避免 go/shadow/rust 这些旧值语义混淆：
+#   single+go   -> go         仅 Go 流量边缘
+#   single+rust -> rust-solo  Rust 流量边缘 + Go 动作助手
+#   dual+go     -> shadow     Go 主 + Rust 影子对拍
+#   dual+rust   -> rust-standby Rust 主 + Go 热备（不做协议回退解密）
+#   dual+both   -> rust       Rust 主 + Go 回退解密（当前双引擎）
+resolve_modes() {
+	config_get ARCH_MODE main arch_mode ''
+	config_get ENGINE_CHOICE main engine_choice ''
+	config_get LEGACY_MODE main engine_mode 'go'
+
+	if [ -z "$ARCH_MODE" ] || [ -z "$ENGINE_CHOICE" ]; then
+		case "$LEGACY_MODE" in
+			go)     ARCH_MODE=single; ENGINE_CHOICE=go ;;
+			shadow) ARCH_MODE=dual;   ENGINE_CHOICE=go ;;
+			rust)   ARCH_MODE=dual;   ENGINE_CHOICE=both ;;
+			dual)   ARCH_MODE=dual;   ENGINE_CHOICE=both ;;
+			*)      ARCH_MODE=single; ENGINE_CHOICE=go ;;
+		esac
+	fi
+	case "$ARCH_MODE" in single|dual) ;; *) ARCH_MODE=single ;; esac
+	case "$ENGINE_CHOICE" in go|rust|both) ;; *) ENGINE_CHOICE=go ;; esac
+
+	# 单架构没有第二套 TLS 边缘；双引擎在这里降级为 Rust 单引擎。
+	if [ "$ARCH_MODE" = "single" ] && [ "$ENGINE_CHOICE" = "both" ]; then
+		log "single arch cannot use dual engines; falling back to rust"
+		ENGINE_CHOICE=rust
+	fi
+
+	case "$ARCH_MODE:$ENGINE_CHOICE" in
+		single:go)   EFFECTIVE_MODE=go ;;
+		single:rust) EFFECTIVE_MODE=rust-solo ;;
+		dual:go)     EFFECTIVE_MODE=shadow ;;
+		dual:rust)   EFFECTIVE_MODE=rust-standby ;;
+		dual:both)   EFFECTIVE_MODE=rust ;;
+		*)           EFFECTIVE_MODE=go ;;
+	esac
+	# 故障接管（edge_failover=go）：Rust 已被判定不可用，Go 边缘接管时必须同时
+	# 把引擎降到 shadow，否则 Go 每个请求还要同步等 Rust 引擎（8×150ms 超时）
+	# 再回退 Go 规则集，既慢又丢 Rust 独有能力（extended CSS 等）。
+	config_get FAILOVER main edge_failover '0'
+	if [ "$FAILOVER" = "go" ]; then
+		log "edge_failover=go active; degrade engine to shadow (Go primary + async rust shadow)"
+		EFFECTIVE_MODE=shadow
+	fi
+	echo "$EFFECTIVE_MODE" > /tmp/netsanitizer-effective-mode
+	log "deploy arch=$ARCH_MODE choice=$ENGINE_CHOICE effective=$EFFECTIVE_MODE"
+}
+
+# 按「总内存 70% / 实例数」给每个 Go 进程算 GOMEMLIMIT，Rust 实例先扣掉
+# 约 600MB sidecar 预算。上限 1024MiB：N100 这类 10GB 设备上两实例仍安全，
+# 同时给大规则集留出更多堆空间，减少 187k 规则下的 GC 抖动。
+# 下限 256MiB，低于当前规则集常驻会触发持续 GC。
+compute_memlimit() {
+	local total mem budget per
+	total=$(count_ports)
+	[ "$total" -lt 1 ] && total=1
+	mem=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)
+	[ -z "$mem" ] && mem=4096
+	budget=$((mem * 70 / 100))
+	per=$((budget / total))
+	if [ "$EFFECTIVE_MODE" = "rust" ] || [ "$EFFECTIVE_MODE" = "rust-standby" ] || [ "$EFFECTIVE_MODE" = "rust-solo" ]; then
+		per=$((per - 600))
+	fi
+	[ "$per" -lt 256 ] && per=256
+	[ "$per" -gt 1024 ] && per=1024
+	MEMLIMIT=$per
+	log "memlimit: total=${mem}MB budget=${budget}MB instances=${total} per=${MEMLIMIT}MiB"
+}
+
+# 4 核 N100 上 Go 默认 4 个 P，再叠加 Rust 4 worker / DFI 11 线程会过度订阅。
+# 默认取物理核数一半（最少 2、最多 4），UCI 的 main.go_maxprocs 可覆盖。
+compute_gomaxprocs() {
+	local cores half
+	cores=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)
+	[ -z "$cores" ] || [ "$cores" -lt 1 ] && cores=4
+	half=$((cores / 2))
+	[ "$half" -lt 2 ] && half=2
+	[ "$half" -gt 4 ] && half=4
+	config_get gmp main go_maxprocs "$half"
+	case "$gmp" in ''|*[!0-9]*) gmp=$half ;; esac
+	[ "$gmp" -lt 1 ] && gmp=$half
+	GOMAXPROCS_OPT=$gmp
+	log "gomaxprocs: cores=${cores} procs=${GOMAXPROCS_OPT}"
+}
+
+apply_firewall() {
+	config_get_bool fw firewall enabled 1
+	[ "$fw" = "1" ] || return 0
+
+	config_get_bool fw4 main filter_ipv4 1
+	config_get_bool fw6 main filter_ipv6 1
+
+	if [ "$fw4" = "1" ]; then
+		ip rule add fwmark 0x100000/0x100000 lookup 100 2>/dev/null
+		ip route add local 0.0.0.0/0 dev lo table 100 2>/dev/null
+	else
+		ip rule del fwmark 0x100000/0x100000 lookup 100 2>/dev/null
+		ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null
+	fi
+	if [ "$fw6" = "1" ]; then
+		ip -6 rule add fwmark 0x100000/0x100000 lookup 100 2>/dev/null
+		ip -6 route add local ::/0 dev lo table 100 2>/dev/null
+	else
+		ip -6 rule del fwmark 0x100000/0x100000 lookup 100 2>/dev/null
+		ip -6 route del local ::/0 dev lo table 100 2>/dev/null
+	fi
+
+	nft delete table inet netsanitizer 2>/dev/null
+
+	local n match4 match6 set4 set6 inif fin dh_if f list
+	n=$(count_ports)
+	# 边缘归 Rust 时核上只把新连接送到 Rust 边缘的单端口；
+	# Go 的 A/B 分片端口仍然在听，作为 fd 委派/回退解密面，不再被核上选中。
+	local tports tcount
+	tports="$PORTS"
+	tcount="$n"
+	if [ "$EDGE_KIND" = "rust" ]; then
+		tports="$EDGE_TCP_PORT"
+		tcount=1
+	fi
+	# DoT/DoQ 853 必须在 prerouting 的 all-TCP tproxy 之前拒绝。
+	# dot 的 forward 链在 redirect_mode=all 时会被 prerouting tproxy 抢先，
+	# 导致 TCP 853 实际进入 MITM 而不是被拒绝。
+	config_get_bool block_dot main block_dot 1
+	local port_set
+	if [ "$tcount" = "1" ]; then
+		port_set="$tports"
+	else
+		port_set="{ $(echo $tports | sed 's/ /, /g') }"
+	fi
+
+	# 接管/劫持范围统一为一个接口列表：默认沿用 dns_hijack_iface（br-lan），
+	# filter_ifaces 可用逗号/空格覆盖成多个桥。之前 tproxy 与 quic_nat 不限 iif，
+	# WAN 入向会一起被劫持；路由器自身公网地址（v6 global，或换成公网 v4 之后）
+	# 也会被 tproxy/quic redirect 抢走，本机服务无法访问。
+	config_get dh_if main dns_hijack_iface 'br-lan'
+	config_get fin main filter_ifaces ''
+	[ -n "$fin" ] || fin="$dh_if"
+	inif=''
+	if [ -n "$fin" ]; then
+		list=$(echo "$fin" | tr ',' ' ' | tr -s ' ')
+		inif='iifname {'
+		for f in $list; do
+			inif="$inif \"$f\","
+		done
+		inif="${inif%,}"
+		inif="$inif }"
+	fi
+
+	config_get redirect_mode firewall redirect_mode 'web'
+	case "$redirect_mode" in
+		all)
+			match4="$inif meta nfproto ipv4 meta l4proto tcp"
+			match6="$inif meta nfproto ipv6 meta l4proto tcp"
+			;;
+		*)
+			# web 模式不再写死 80/443：redirect_ports 允许把 Cloudflare 备用端口
+			# （8443/2053/2083/2087/2096）一起纳入 tproxy，否则这些端口上的 HTTPS
+			# 会绕过 MITM。80/443 始终保留，非法项直接丢弃。
+			config_get rports firewall redirect_ports '80 443 8443 2053 2083 2087 2096'
+			rset='80, 443'
+			for rp_one in $rports; do
+				case "$rp_one" in ''|*[!0-9]*) continue ;; esac
+				[ "$rp_one" -ge 1 ] && [ "$rp_one" -le 65535 ] || continue
+				[ "$rp_one" = "80" ] || [ "$rp_one" = "443" ] && continue
+				rset="$rset, $rp_one"
+			done
+			match4="$inif meta nfproto ipv4 tcp dport { $rset }"
+			match6="$inif meta nfproto ipv6 tcp dport { $rset }"
+			;;
+	esac
+
+	{
+		echo 'table inet netsanitizer {'
+		echo '  chain prerouting {'
+		echo '    type filter hook prerouting priority mangle; policy accept;'
+		echo '    ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } return'
+		echo '    ip6 daddr { ::1, fc00::/7, fe80::/10 } return'
+		# 本机地址（含 WAN 公网 v4 / global v6）直接放行，否则路由器自身服务
+		# 会被 tproxy 抢到 18080。fib 在每个新连接上只算一次，开销可忽略。
+		echo '    fib daddr type local return'
+		if [ "$block_dot" = "1" ]; then
+			[ "$fw4" = "1" ] && echo '    meta nfproto ipv4 tcp dport 853 reject with tcp reset'
+			[ "$fw4" = "1" ] && echo '    meta nfproto ipv4 udp dport 853 reject'
+			[ "$fw6" = "1" ] && echo '    meta nfproto ipv6 tcp dport 853 reject with tcp reset'
+			[ "$fw6" = "1" ] && echo '    meta nfproto ipv6 udp dport 853 reject'
+		fi
+		# 53/TCP 必须先放回 nat 链：prerouting(filter,mangle=-150) 早于
+		# dstnat(-100)，redirect_mode=all 时 all-TCP tproxy 会把 LAN 的 TCP DNS
+		# 抢走，客户端拿不到应答。return 只退出本链，dns_nat 的 redirect 仍生效。
+		[ "$fw4" = "1" ] && echo '    meta nfproto ipv4 tcp dport 53 return'
+		[ "$fw6" = "1" ] && echo '    meta nfproto ipv6 tcp dport 53 return'
+		# A/B 分流。NetSanitizer 挂在主路由后面时，IPv4 源地址已被主路由 NAT 成
+		# 某台固定 LAN 主机，按 saddr 哈希会让全部流量落到同一实例（实测 100%→18080）。
+		# conn：每新建连接轮询，保证 50/50，适合作为默认 A/B 对照；
+		# client：按源 IP 固定，适合 NetSanitizer 直接作为客户端网关、没有上游 NAT 的拓扑；
+		# dest：按目标 IP 固定，保留同一站点的进程内状态。
+		config_get ab_split main ab_split 'conn'
+		if [ "$n" = "1" ]; then
+			[ "$fw4" = "1" ] && echo "    $match4 ct state new ct mark set 0"
+			[ "$fw6" = "1" ] && echo "    $match6 ct state new ct mark set 0"
+		else
+			case "$ab_split" in
+				client)
+					set4="jhash ip saddr mod $n"
+					set6="jhash ip6 saddr mod $n"
+					;;
+				dest)
+					set4="jhash ip daddr mod $n"
+					set6="jhash ip6 daddr mod $n"
+					;;
+				*)
+					set4="numgen inc mod $n"
+					set6="numgen inc mod $n"
+					;;
+			esac
+			[ "$fw4" = "1" ] && echo "    $match4 ct state new ct mark set $set4"
+			[ "$fw6" = "1" ] && echo "    $match6 ct state new ct mark set $set6"
+		fi
+		[ "$fw4" = "1" ] && echo "    $match4 ct state established,related meta mark set 0x100000 accept"
+		[ "$fw6" = "1" ] && echo "    $match6 ct state established,related meta mark set 0x100000 accept"
+		local idx=0 p
+		for p in $tports; do
+			[ "$fw4" = "1" ] && echo "    $match4 ct state new ct mark $idx tproxy ip to :$p counter meta mark set 0x100000 accept"
+			[ "$fw6" = "1" ] && echo "    $match6 ct state new ct mark $idx tproxy ip6 to :$p counter meta mark set 0x100000 accept"
+			idx=$((idx + 1))
+		done
+		echo '  }'
+		if [ "$n" = "1" ]; then
+			# 单实例时上面的 ct mark 规则也成立（mod 1 = 0）
+			:
+		fi
+		config_get qm main quic_mode 'block'
+		config_get qp main quic_port '18443'
+		case "$qp" in ''|*[!0-9]*) qp=18443 ;; esac
+		# 边缘归 Rust 时 H3 由 Rust 边缘接管，核上的 UDP redirect 必须改指
+		# Rust 的 h3 端口；否则客户端 H3 仍进 Go 的 18443，而 Go 在 rust 模式下
+		# 不监听 H3，表现就是"QUIC 一开个别站点打不开"。
+		[ "$EDGE_KIND" = "rust" ] && qp="$EDGE_H3_PORT"
+		# QUIC 接管端口集合：浏览器/客户端除 443 外还会在 8443 等非标端口跑 H3
+		# （Cloudflare 备用端口 2053/2083/2087/2096/8443）。只重定向 443 会让
+		# 这些连接直接绕过 MITM。列表按数字校验后拼成 nft 集合。
+		# QUIC 接管端口集合：默认只接管 443。不要把 8443 放进来：
+		# Agora 等 RTC/语音会走 UDP 8443，按端口 redirect 会把它当 H3 吞掉。
+		config_get qports main quic_ports '443'
+		qset=''
+		for qp_one in $qports; do
+			case "$qp_one" in ''|*[!0-9]*) continue ;; esac
+			[ "$qp_one" -ge 1 ] && [ "$qp_one" -le 65535 ] || continue
+			if [ -z "$qset" ]; then qset="$qp_one"; else qset="$qset, $qp_one"; fi
+		done
+		[ -n "$qset" ] || qset=443
+		# LAN DNS 强制接管：dns_mode=force 时，局域网客户端无论把 DNS 写成
+		# 8.8.8.8 还是运营商地址，UDP/TCP 53 都先落到本机 dnsmasq，再由
+		# dnsmasq 转发到 NetSanitizer 的过滤上游。只匹配 br-lan 入向，路由器自身
+		# 和上游转发流量不受影响；私网目标不劫持，避免打断内网自建 DNS。
+		config_get_bool dns_hijack main dns_hijack 1
+		config_get dmode main dns_mode 'observe'
+		if [ "$dns_hijack" = "1" ] && [ "$dmode" = "force" ]; then
+			echo '  chain dns_nat {'
+			echo '    type nat hook prerouting priority dstnat; policy accept;'
+			echo "    $inif ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } return"
+			echo "    $inif ip6 daddr { ::1, fc00::/7, fe80::/10 } return"
+			[ "$fw4" = "1" ] && echo "    $inif meta nfproto ipv4 udp dport 53 redirect to :53"
+			[ "$fw4" = "1" ] && echo "    $inif meta nfproto ipv4 tcp dport 53 redirect to :53"
+			[ "$fw6" = "1" ] && echo "    $inif meta nfproto ipv6 udp dport 53 redirect to :53"
+			[ "$fw6" = "1" ] && echo "    $inif meta nfproto ipv6 tcp dport 53 redirect to :53"
+			echo '  }'
+		fi
+		case "$qm" in
+			mitm)
+				echo '  chain quic_nat {'
+				echo '    type nat hook prerouting priority dstnat; policy accept;'
+				echo '    ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } return'
+				echo '    ip6 daddr { ::1, fc00::/7, fe80::/10 } return'
+				echo '    fib daddr type local return'
+				[ "$fw4" = "1" ] && echo "    $inif meta nfproto ipv4 udp dport { $qset } counter redirect to :$qp"
+				[ "$fw6" = "1" ] && echo "    $inif meta nfproto ipv6 udp dport { $qset } counter redirect to :$qp"
+				echo '  }'
+				;;
+			sniff|passthrough)
+				# sniff 只旁路识别 SNI，不阻断 UDP/443；passthrough 完全放行。
+				;;
+			*)
+				config_get_bool block_quic main block_quic 1
+				if [ "$block_quic" = "1" ]; then
+					echo '  chain quic {'
+					echo '    type filter hook forward priority 0; policy accept;'
+					[ "$fw4" = "1" ] && echo "    meta nfproto ipv4 udp dport { $qset } reject"
+					[ "$fw6" = "1" ] && echo "    meta nfproto ipv6 udp dport { $qset } reject"
+					echo '  }'
+				fi
+				;;
+		esac
+		# DoT/DoQ 走 853/TCP+UDP，不经过 dnsmasq；不拦会让 Android 私人 DNS
+		# 等客户端完全绕过 DNS 接管。只拦 forward，路由器自身上游 DNS 不受影响；
+		# 私网目标直接放行，便于内网自建 DoT 服务器。
+		if [ "$block_dot" = "1" ]; then
+			echo '  chain dot {'
+			echo '    type filter hook forward priority 0; policy accept;'
+			echo '    ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } return'
+			echo '    ip6 daddr { ::1, fc00::/7, fe80::/10 } return'
+			[ "$fw4" = "1" ] && echo '    meta nfproto ipv4 tcp dport 853 reject with tcp reset'
+			[ "$fw4" = "1" ] && echo '    meta nfproto ipv4 udp dport 853 reject'
+			[ "$fw6" = "1" ] && echo '    meta nfproto ipv6 tcp dport 853 reject with tcp reset'
+			[ "$fw6" = "1" ] && echo '    meta nfproto ipv6 udp dport 853 reject'
+			echo '  }'
+		fi
+		echo '}'
+	} | nft -f - || {
+		log "nft load failed"
+		return 1
+	}
+	log "firewall applied, mode:$redirect_mode ipv4:$fw4 ipv6:$fw6 ports:$PORTS"
+}
+
+remove_firewall() {
+	nft delete table inet netsanitizer 2>/dev/null
+	ip rule del fwmark 0x100000/0x100000 lookup 100 2>/dev/null
+	ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null
+	ip -6 rule del fwmark 0x100000/0x100000 lookup 100 2>/dev/null
+	ip -6 route del local ::/0 dev lo table 100 2>/dev/null
+}
+
+# 故障切换进行中（180s 内）：这期间 restart 不能把 dnsmasq 还原成无过滤上游，
+# 否则切换瞬间会有一个“广告能解析、页面没过滤”的窗口。
+edge_switching() {
+	[ -f /tmp/netsanitizer-edge-switching ] || return 1
+	local ts now
+	ts=$(cat /tmp/netsanitizer-edge-switching 2>/dev/null)
+	case "$ts" in ''|*[!0-9]*) return 1 ;; esac
+	now=$(date +%s)
+	[ $((now - ts)) -le 180 ]
+}
+
+# DNS 接管：dns_mode=force 时把 dnsmasq 的上游指向内置 DNS（127.0.0.1#5353），
+# 由 netsanitizerd 转发并剥离 HTTPS 记录里的 ech 参数；关闭时还原 dnsmasq 原配置。
+dns_redirect_restore() {
+	[ -f /etc/netsanitizer/dnsmasq.bak ] || return 0
+	local orig
+	orig=$(cat /etc/netsanitizer/dnsmasq.bak 2>/dev/null)
+	case "$orig" in
+		1) uci -q set dhcp.@dnsmasq[0].noresolv='1' ;;
+		*) uci -q delete dhcp.@dnsmasq[0].noresolv ;;
+	esac
+	uci -q delete dhcp.@dnsmasq[0].server
+	if [ -f /etc/netsanitizer/dnsmasq.bak.server ]; then
+		while read -r srv; do
+			[ -n "$srv" ] && uci -q add_list dhcp.@dnsmasq[0].server="$srv"
+		done < /etc/netsanitizer/dnsmasq.bak.server
+	fi
+	# 恢复 dnsmasq 原来的 addmac 设置；没有备份说明不是本插件改的。
+	if [ -f /etc/netsanitizer/dnsmasq.bak.addmac ]; then
+		origmac=$(cat /etc/netsanitizer/dnsmasq.bak.addmac 2>/dev/null)
+		if [ -n "$origmac" ]; then
+			uci -q set dhcp.@dnsmasq[0].addmac="$origmac"
+		else
+			uci -q delete dhcp.@dnsmasq[0].addmac
+		fi
+	fi
+	uci -q commit dhcp
+	rm -f /etc/netsanitizer/dnsmasq.bak /etc/netsanitizer/dnsmasq.bak.server /etc/netsanitizer/dnsmasq.bak.addmac
+	( detach_procd_lock; sleep 1; /etc/init.d/dnsmasq reload >/dev/null 2>&1 ) &
+	log "dns upstream restored"
+}
+
+dns_redirect_apply() {
+	config_get mode main dns_mode 'observe'
+	if [ "$mode" != "force" ]; then
+		dns_redirect_restore
+		return 0
+	fi
+	local listen port listen_b port_b pm extra
+	config_get listen main dns_listen '127.0.0.1:15353'
+	config_get listen_b main dns_listen_b '127.0.0.1:15354'
+	config_get pm main process_mode 'multi'
+	port=${listen##*:}
+	case "$port" in ''|*[!0-9]*) port=15353 ;; esac
+	port_b=${listen_b##*:}
+	case "$port_b" in ''|*[!0-9]*) port_b=15354 ;; esac
+	# 边缘归 Rust 时过滤 DNS 在 Rust 边缘里，dnsmasq 必须指到它，
+	# 否则所有查询都进 Go 的 15353，Rust 边缘的 DNS 阻断/ECH 剥离不会生效。
+	if [ "$EDGE_KIND" = "rust" ]; then
+		port="$EDGE_DNS_PORT"
+		pm="rust"
+	fi
+	mkdir -p /etc/netsanitizer
+	[ -f /etc/netsanitizer/dnsmasq.bak ] || {
+		uci -q get dhcp.@dnsmasq[0].noresolv 2>/dev/null > /etc/netsanitizer/dnsmasq.bak
+		uci -q get dhcp.@dnsmasq[0].server 2>/dev/null > /etc/netsanitizer/dnsmasq.bak.server || true
+	}
+	# 让 dnsmasq 在转发查询里带上请求方 MAC（EDNS option 65001），
+	# netsanitizerd 才能把 127.0.0.1 还原成真实 LAN 主机；转发上游前会删掉该 option。
+	config_get clientmac main dns_add_mac '1'
+	if [ "$clientmac" != "0" ]; then
+		[ -f /etc/netsanitizer/dnsmasq.bak.addmac ] || uci -q get dhcp.@dnsmasq[0].addmac 2>/dev/null > /etc/netsanitizer/dnsmasq.bak.addmac || true
+		uci -q set dhcp.@dnsmasq[0].addmac='1'
+	else
+		# 运行期关闭本插件的 MAC 注入；停止/卸载时再由 dns_redirect_restore 恢复原值。
+		uci -q delete dhcp.@dnsmasq[0].addmac
+	fi
+	uci -q set dhcp.@dnsmasq[0].noresolv='1'
+	uci -q delete dhcp.@dnsmasq[0].server
+	uci -q add_list dhcp.@dnsmasq[0].server="127.0.0.1#$port"
+	# A/B 双实例：B 也起一个过滤 DNS（默认 127.0.0.1:15354），
+	# 两个上游都走 NetSanitizer，不做明文旁路；A 挂掉时 dnsmasq 仍有过滤上游可用。
+	if [ "$pm" = "ab" ] && [ "$port_b" != "$port" ]; then
+		uci -q add_list dhcp.@dnsmasq[0].server="127.0.0.1#$port_b"
+		extra=" / 127.0.0.1#$port_b"
+	else
+		extra=""
+	fi
+	# 双边缘都活着时把“另一个边缘”的过滤 DNS 也挂上：dnsmasq 会同时向多个上游
+	# 发问取最快应答，谁活着用谁。这样故障切换的 restart 空档既不会断解析，
+	# 也不会出现无过滤上游（两个上游都自带规则表）。
+	local alt=""
+	if [ "$EDGE_KIND" = "rust" ]; then
+		alt=${listen##*:}
+		case "$alt" in ''|*[!0-9]*) alt=15353 ;; esac
+	else
+		alt="$EDGE_DNS_PORT"
+		case "$alt" in ''|*[!0-9]*) alt='' ;; esac
+	fi
+	if [ -n "$alt" ] && [ "$alt" != "$port" ] && [ "$alt" != "$port_b" ] \
+		&& netstat -lnu 2>/dev/null | grep -q ":$alt "; then
+		uci -q add_list dhcp.@dnsmasq[0].server="127.0.0.1#$alt"
+		extra="$extra / 127.0.0.1#$alt"
+	fi
+	uci -q commit dhcp
+	log "dns upstream -> 127.0.0.1#$port${extra} (client mac=$clientmac mode=$pm)"
+}
+
+# 等实例真正绑定后再让 dnsmasq 切上游，避免启动瞬间 DNS 全断
+dns_redirect_schedule() {
+	config_get mode main dns_mode 'observe'
+	[ "$mode" = "force" ] || { dns_redirect_restore; return 0; }
+	(
+		detach_procd_lock
+		# 以「端口真的在监听」为准，而不是日志里出现某一行：
+		# 升级/重启后 dnsmasq 若不切成过滤上游，DNS 前置拦截会静默失效。
+		config_get listen main dns_listen '127.0.0.1:15353'
+		port=${listen##*:}
+		case "$port" in ''|*[!0-9]*) port=15353 ;; esac
+		# 与 dns_redirect_apply 同一口径：Rust 边缘模式下等的是 Rust 的 DNS 端口。
+		[ "$EDGE_KIND" = "rust" ] && port="$EDGE_DNS_PORT"
+		# 故障切换场景：先把「两边过滤 DNS」都挂上再等就绪，
+		# 避免 restart 后的空档里 dnsmasq 还指着刚被杀掉的旧端口。
+		if edge_switching; then
+			dns_redirect_apply
+			/etc/init.d/dnsmasq reload >/dev/null 2>&1
+			log "edge switching: dual filtered dns upstream applied before readiness wait"
+		fi
+		i=0
+		ready=0
+		while [ "$i" -lt 25 ]; do
+			if netstat -lnu 2>/dev/null | grep -q ":$port "; then ready=1; break; fi
+			i=$((i+1))
+			sleep 1
+		done
+		if [ "$ready" = "1" ]; then
+			dns_redirect_apply
+			/etc/init.d/dnsmasq reload >/dev/null 2>&1
+			log "dns upstream -> 127.0.0.1#$port (ready after ${i}s)"
+			# 对端边缘的过滤 DNS 通常晚几秒才 listen（Go 冷启动约 3~5s），
+			# dns_redirect_apply 那一刻它还没起来就会被跳过。这里补挂一次，
+			# 让 dnsmasq 同时持有两个过滤上游：切换瞬间既不断解析也不漏过滤。
+			alt=""
+			if [ "$EDGE_KIND" = "rust" ]; then
+				alt=${listen##*:}
+				case "$alt" in ''|*[!0-9]*) alt=15353 ;; esac
+			else
+				alt="$EDGE_DNS_PORT"
+				case "$alt" in ''|*[!0-9]*) alt='' ;; esac
+			fi
+			j=0
+			while [ -n "$alt" ] && [ "$alt" != "$port" ] && [ "$j" -lt 15 ]; do
+				if netstat -lnu 2>/dev/null | grep -q ":$alt "; then
+					if ! uci -q get dhcp.@dnsmasq[0].server 2>/dev/null | grep -q "#$alt"; then
+						uci -q add_list dhcp.@dnsmasq[0].server="127.0.0.1#$alt"
+						uci -q commit dhcp
+						/etc/init.d/dnsmasq reload >/dev/null 2>&1
+						log "dns upstream fallback added: 127.0.0.1#$alt"
+					fi
+					break
+				fi
+				j=$((j + 1))
+				sleep 1
+			done
+		else
+			log "dns strip server not listening on $port after ${i}s, skip redirect"
+		fi
+	) &
+}
+
+start_instance() {
+	local port="$1" idx="$2" total="$3" dnsflag="$4" h3="" goact="" gofd="" emode
+	[ "$idx" = "0" ] && h3="$H3_ARGS"
+	emode="$EFFECTIVE_MODE"
+	case "$emode" in
+		rust|rust-standby|rust-solo)
+			[ "$idx" = "0" ] && goact="-go-action-socket /tmp/netsanitizer-goact.sock"
+			;;
+	esac
+	[ "$idx" = "0" ] && [ "$emode" = "rust" ] && gofd="-go-fd-delegate /tmp/netsanitizer-go-fd.sock"
+	# 只用完整版（原生 Brotli/Zstd + HTTP/2），不再区分 flavor
+	local bin="$ACTIVE_BIN"
+	[ -x "$bin" ] || bin=/usr/bin/netsanitizerd-full
+	[ -x "$bin" ] || bin=/usr/bin/netsanitizerd
+	log "instance port=$port idx=$idx/$total dns=$dnsflag bin=$bin"
+	procd_open_instance "netsanitizer-$port"
+	procd_set_param command /bin/sh -c "GOMEMLIMIT=${MEMLIMIT}MiB GOMAXPROCS=${GOMAXPROCS_OPT} exec $bin -config /etc/config/netsanitizer -listen '[::]:$port' -instance $idx -instances $total -dns=$dnsflag $h3 $goact $gofd -status /tmp/netsanitizer-$port.status 2>>/var/log/netsanitizer.log"
+	procd_set_param respawn 3600 5 0
+	procd_set_param limits nofile="65536 65536"
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}
+
+# 单架构 Rust：只起一个不监听 TLS/DNS 的 Go 动作助手，给 Rust edge 提供
+# $replace/$urltransform/$cookie 等 Go 专属动作；不占 18080/18443。
+start_action_helper() {
+	local bin="$ACTIVE_BIN"
+	[ -x "$bin" ] || bin=/usr/bin/netsanitizerd-full
+	[ -x "$bin" ] || bin=/usr/bin/netsanitizerd
+	log "start Go action helper (single-arch Rust)"
+	procd_open_instance "netsanitizer-action"
+	procd_set_param command /bin/sh -c "GOMEMLIMIT=${MEMLIMIT}MiB GOMAXPROCS=${GOMAXPROCS_OPT} exec $bin -config /etc/config/netsanitizer -listen 127.0.0.1:0 -action-only -dns=false -instance 0 -instances 1 -go-action-socket /tmp/netsanitizer-goact.sock -status /tmp/netsanitizer-action.status 2>>/var/log/netsanitizer.log"
+	procd_set_param respawn 3600 5 0
+	procd_set_param limits nofile="65536 65536"
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}
+
+# single_process 模式：一个 netsanitizerd 监听全部端口，规则/证书/上游连接池只保留一份。
+start_single() {
+	local total first addrs p bin goact="" gofd="" emode
+	bin="$ACTIVE_BIN"
+	[ -x "$bin" ] || bin=/usr/bin/netsanitizerd-full
+	[ -x "$bin" ] || bin=/usr/bin/netsanitizerd
+	emode="$EFFECTIVE_MODE"
+	case "$emode" in
+		rust|rust-standby|rust-solo) goact="-go-action-socket /tmp/netsanitizer-goact.sock" ;;
+	esac
+	[ "$emode" = "rust" ] && gofd="-go-fd-delegate /tmp/netsanitizer-go-fd.sock"
+	total=$(count_ports)
+	first=$(echo $PORTS | awk '{print $1}')
+	addrs=""
+	for p in $PORTS; do
+		[ -n "$addrs" ] && addrs="$addrs,"
+		addrs="${addrs}[::]:$p"
+	done
+	log "single-process ports=$PORTS addrs=$addrs bin=$bin"
+	procd_open_instance "netsanitizer"
+	procd_set_param command /bin/sh -c "GOMEMLIMIT=${MEMLIMIT}MiB GOMAXPROCS=${GOMAXPROCS_OPT} GOGC=100 exec $bin -config /etc/config/netsanitizer -listen-multi '$addrs' -single-process -reuseport -instance 0 -instances 1 -dns=1 $H3_ARGS $goact $gofd -status /tmp/netsanitizer-$first.status 2>>/var/log/netsanitizer.log"
+	procd_set_param respawn 3600 5 0
+	procd_set_param limits nofile="65536 65536"
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}
+
+# A/B 模式：两个进程各自监听自己的端口，由 nft 按客户端 IP 哈希选端口。
+# 不再用 SO_REUSEPORT 让内核按四元组哈希抢连接：长连接/大客户端会把
+# A/B 比例拉成 2:1，样本不可比；按 saddr 固定实例还能保住证书/策略状态。
+start_ab() {
+	local bin_a bin_b bin0 bin1 bin i dns h3 goact="" gofd="" emode active p0 p1 port dns_a dns_b dnslisten
+	bin_a=/usr/bin/netsanitizerd-full.a
+	bin_b=/usr/bin/netsanitizerd-full.b
+	# 真 A/B：两个槽各跑各的二进制，而不是两份同一个 ACTIVE_BIN。
+	# 升级脚本会把新版本写进非活动槽，因此 A/B 期间天然形成“旧 vs 新”灰度。
+	[ -x "$bin_a" ] || bin_a="$ACTIVE_BIN"
+	[ -x "$bin_b" ] || bin_b="$ACTIVE_BIN"
+	active=$(readlink -f "$ACTIVE_BIN" 2>/dev/null)
+	# 实例 0 负责汇总状态、DNS 和 H3，必须跟随 netsanitizerd-full 指向的当前槽，
+	# 否则新版本升级后仍由旧版本写 mergeStatus，ABInstances/Instances 会失真。
+	if [ "$active" = "$bin_b" ]; then
+		bin0="$bin_b"; bin1="$bin_a"
+	else
+		bin0="$bin_a"; bin1="$bin_b"
+	fi
+	emode="$EFFECTIVE_MODE"
+	case "$emode" in
+		rust|rust-standby|rust-solo) goact="-go-action-socket /tmp/netsanitizer-goact.sock" ;;
+	esac
+	[ "$emode" = "rust" ] && gofd="-go-fd-delegate /tmp/netsanitizer-go-fd.sock"
+	p0=$(echo $PORTS | awk '{print $1}')
+	p1=$(echo $PORTS | awk '{print $2}')
+	[ -n "$p0" ] || p0=18080
+	[ -n "$p1" ] || p1=$((p0 + 1))
+	config_get dns_a main dns_listen '127.0.0.1:15353'
+	config_get dns_b main dns_listen_b '127.0.0.1:15354'
+	log "ab-process ports=$p0/$p1 bin0=$bin0 bin1=$bin1 active=$active dns=$dns_a/$dns_b"
+	for i in 0 1; do
+		if [ "$i" = "0" ]; then bin="$bin0"; dns=1; dnslisten="$dns_a"; h3="$H3_ARGS"; port="$p0"; else bin="$bin1"; dns=1; dnslisten="$dns_b"; h3=""; port="$p1"; fi
+		procd_open_instance "netsanitizer-ab-$i"
+		procd_set_param command /bin/sh -c "GOMEMLIMIT=${MEMLIMIT}MiB GOMAXPROCS=${GOMAXPROCS_OPT} GOGC=100 exec $bin -config /etc/config/netsanitizer -listen '[::]:$port' -instance $i -instances 2 -dns=$dns -dns-listen '$dnslisten' $h3 $goact $gofd -status /tmp/netsanitizer-ab-$i.status 2>>/var/log/netsanitizer.log"
+		procd_set_param respawn 3600 5 0
+		procd_set_param limits nofile="65536 65536"
+		procd_set_param stdout 0
+		procd_set_param stderr 0
+		procd_close_instance
+	done
+	if [ -x /usr/sbin/netsanitizer-ab-watch ]; then
+		procd_open_instance "netsanitizer-ab-watch"
+		procd_set_param command /usr/sbin/netsanitizer-ab-watch
+		procd_set_param respawn 3600 5 0
+		procd_set_param stdout 0
+		procd_set_param stderr 0
+		procd_close_instance
+	fi
+}
+
+# quic-go 会尝试把 UDP 接收缓冲调到 7MB；OpenWrt 默认 rmem_max 只有约 208KB，
+# 不放开会在每次启动时打印 "failed to sufficiently increase receive buffer size"，
+# 高吞吐 H3（视频/大文件）容易丢包。这里只抬高上限，不预分配内存。
+tune_quic_buffers() {
+	local want=8388608 cur
+	for f in /proc/sys/net/core/rmem_max /proc/sys/net/core/wmem_max; do
+		[ -w "$f" ] || continue
+		cur=$(cat "$f" 2>/dev/null)
+		case "$cur" in ''|*[!0-9]*) cur=0 ;; esac
+		[ "$cur" -ge "$want" ] || echo "$want" > "$f" 2>/dev/null
+	done
+}
+
+# HTML 物理净化 sidecar：Go 边缘把已解压 HTML 通过 /tmp/netsanitizer-html.sock 送过来，
+# 单遍删除强广告选择器命中的节点。必须比 netsanitizerd 先起，否则 Go 启动时的
+# Available() 探测会失败，整轮运行期都不会再用它。
+start_html() {
+	local on bin sock ms
+	config_get_bool on main rust_html_clean 1
+	[ "$on" = "1" ] || { log "rust_html_clean=0, skip html cleanser"; return 0; }
+	bin=/usr/bin/netsanitizer-html
+	[ -x "$bin" ] || { log "html cleanser $bin missing"; return 0; }
+	config_get sock main html_clean_socket '/tmp/netsanitizer-html.sock'
+	config_get ms main html_clean_max_bytes '2097152'
+	case "$ms" in ''|*[!0-9]*) ms=2097152 ;; esac
+	[ -n "$tz" ] || tz=Asia/Shanghai
+	rm -f "$sock"
+	log "start html cleanser: $bin socket=$sock"
+	procd_open_instance "netsanitizer-html"
+	procd_set_param command "$bin" --socket "$sock" --max-bytes "$ms"
+	procd_set_param env TZ="$tz"
+	procd_set_param respawn 3600 5 0
+	procd_set_param limits nofile="16384 16384"
+	procd_set_param stdout 0
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+# Rust 主模式：起一个共享 sidecar，所有 Go 实例只连 Unix socket。
+# 规则/语义模型只解析一次，Go 侧不再各自 exec 一个 netsanitizer-engine。
+start_engine() {
+	local mode bin sock rules workers extra ssites
+	case "$EFFECTIVE_MODE" in
+		rust|rust-standby|rust-solo) ;;
+		*) return 0 ;;
+	esac
+	config_get bin main engine_bin '/usr/bin/netsanitizer-engine'
+	if [ ! -x "$bin" ]; then
+		log "deploy=$EFFECTIVE_MODE but $bin missing; Go instances will spawn private sidecars"
+		return 0
+	fi
+	config_get sock main engine_socket '/tmp/netsanitizer-engine.sock'
+	config_get rules main engine_rules_dir '/etc/netsanitizer/rules.d'
+	config_get rulemeta main rule_manifest '/etc/netsanitizer/snapshots/rules.meta.json'
+	config_get workers main engine_workers ''
+	case "$workers" in ''|*[!0-9]*) workers=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null) ;; esac
+	[ -z "$workers" ] || [ "$workers" -le 0 ] && workers=2
+	rm -f "$sock"
+	extra=""
+	config_get ssites main semantic_sites ''
+	config_get v main semantic_rules ''
+	[ -z "$v" ] && config_get v main semantic_custom ''
+	[ -z "$v" ] && [ -f /etc/netsanitizer/semantic.rules.json ] && v=/etc/netsanitizer/semantic.rules.json
+	[ -n "$v" ] && extra="$extra --custom $v"
+	config_get v main semantic_model ''
+	[ -n "$v" ] && extra="$extra --model $v"
+	config_get v main semantic_site_thresholds ''
+	[ -z "$v" ] && config_get v main semantic_site_spec ''
+	[ -n "$v" ] && extra="$extra --site-spec $v"
+	local sm sl st
+	config_get sm main semantic_mode 'shadow'
+	config_get sl main semantic_level 'standard'
+	config_get st main semantic_score ''
+	[ -z "$st" ] && config_get st main semantic_threshold '0.85'
+	log "start shared engine: $bin socket=$sock workers=$workers rules=$rules"
+	# $app 规则处置必须与 Go 侧同一口径：uci app_scope_drop=1 时整条丢弃，
+	# 默认忽略作用域按全局生效（见 rules.SetAppScopeDrop）。
+	local asd
+	config_get_bool asd main app_scope_drop 1
+	procd_open_instance "netsanitizer-engine"
+	procd_set_param command "$bin" serve --rules "$rules" --ruleset-meta "$rulemeta" --socket "$sock" --workers "$workers" \
+		--mode "$sm" --level "$sl" --threshold "$st" --sites "$ssites" $extra
+	# Hyperscan/Vectorscan 多模式预筛：libhs 已随包安装时启用；缺失时引擎自动回退逐 token。
+	procd_set_param env NETSANITIZER_HS=1 "NETSANITIZER_APP_SCOPE_DROP=$asd"
+	procd_set_param respawn 3600 5 0
+	procd_set_param limits nofile="65536 65536"
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}
+
+# P0 独立流量观察引擎：独立进程采集 br-lan 的流级特征，不参与拦截。
+# 故意不复用 netsanitizerd 的 goroutine/热路径，避免观察逻辑影响转发和 TLS 代理。
+start_flow_observer() {
+	local on bin iface interval tcp_idle udp_idle max_flows max_out out logfile tz qm sniff
+	# 默认与 dfi_enabled 对齐：DFI 依赖 flow 快照，flow 默认关闭会让 DFI 空转。
+	config_get_bool on main flow_enabled 1
+	[ "$on" = "1" ] || return 0
+	config_get qm main quic_mode 'block'
+	sniff=""
+	[ "$qm" = "sniff" ] && sniff="-quic-sniff"
+
+	config_get bin main flow_bin '/usr/bin/netsanitizer-flow-rs'
+	if [ ! -x "$bin" ]; then
+		log "flow_enabled=1 but $bin missing"
+		return 0
+	fi
+	config_get tz main timezone 'Asia/Shanghai'
+	[ -n "$tz" ] || tz=Asia/Shanghai
+	config_get iface main flow_iface 'br-lan'
+	config_get interval main flow_interval '1s'
+	config_get tcp_idle main flow_tcp_idle '3m'
+	config_get udp_idle main flow_udp_idle '30s'
+	config_get max_flows main flow_max_flows '50000'
+	config_get max_out main flow_max_output '2000'
+	config_get out main flow_out_dir '/tmp/netsanitizer-flow'
+	case "$max_flows" in ''|*[!0-9]*) max_flows=50000 ;; esac
+	case "$max_out" in ''|*[!0-9]*) max_out=2000 ;; esac
+	mkdir -p "$out"
+	logfile="/var/log/netsanitizer-flow.log"
+	touch "$logfile"
+	log "start flow observer: iface=$iface interval=$interval out=$out"
+	procd_open_instance "netsanitizer-flow"
+	procd_set_param command /bin/sh -c "exec '$bin' -iface '$iface' -interval '$interval' -tcp-idle '$tcp_idle' -udp-idle '$udp_idle' -max-flows '$max_flows' -max-output '$max_out' -out-dir '$out' $sniff >>'$logfile' 2>&1"
+	procd_set_param env TZ="$tz"
+	procd_set_param respawn 3600 5 0
+	procd_set_param limits nofile="65536 65536"
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}
+
+# P1 DFI 流量行为引擎：独立进程只读 P0 快照，做特征/打分，不抓包；默认只观察，block 模式按配置下发。
+start_dfi_observer() {
+	local on bin flow_dir out interval min_score top closed_interval logfile tz
+	local mode model block shadow_log block_events dns_map quic_sni min_samples min_positives threshold learn_max
+	local auto_min_holdout auto_min_precision auto_min_recall auto_min_accuracy
+	local assoc_window assoc_max assoc_block assoc_cross_ip assoc_min_score
+	local focus_file url_model url_candidates url_mode url_threshold url_min_samples url_min_positives url_learn
+	config_get_bool on main dfi_enabled 1
+	[ "$on" = "1" ] || return 0
+
+	config_get bin main dfi_bin '/usr/bin/netsanitizer-dfi'
+	config_get sec_bin main dfi_security_bin '/usr/bin/netsanitizer-dfi-sec'
+	config_get sec_out main dfi_security_out '/tmp/netsanitizer-dfi-security'
+	if [ ! -x "$bin" ]; then
+		log "dfi_enabled=1 but $bin missing"
+		return 0
+	fi
+	config_get flow_dir main flow_out_dir '/tmp/netsanitizer-flow'
+	config_get out main dfi_out_dir '/tmp/netsanitizer-dfi'
+	config_get interval main dfi_interval '1s'
+	config_get min_score main dfi_min_score '50'
+	config_get top main dfi_top '200'
+	config_get closed_interval main dfi_closed_interval '30s'
+	config_get mode main dfi_mode 'learn'
+	config_get model main dfi_model "$out/model.json"
+	config_get block main dfi_block "$out/block.json"
+	config_get shadow_log main dfi_shadow_log "$out/shadow.jsonl"
+	config_get block_events main block_events '/tmp/netsanitizer-block-events.jsonl'
+	config_get dns_map main dns_map '/tmp/netsanitizer-dns-map.json'
+	config_get quic_sni main quic_sni_map '/tmp/netsanitizer-flow/quic-sni.json'
+	config_get focus_file main cross_focus '/tmp/netsanitizer-cross-focus.jsonl'
+	config_get min_samples main dfi_min_samples '300'
+	config_get min_positives main dfi_min_positives '30'
+	config_get threshold main dfi_block_threshold '0.88'
+	config_get gbdt_model main dfi_gbdt_model '/etc/netsanitizer/dfi-gbdt.json'
+	config_get gbdt_weight main dfi_gbdt_weight '0.3'
+	config_get url_model main dfi_url_model "$out/url-model.json"
+	config_get url_candidates main dfi_url_model_candidates "$out/url-candidates.json"
+	config_get url_mode main dfi_url_model_mode 'shadow'
+	config_get url_threshold main dfi_url_model_threshold '0.90'
+	config_get url_min_samples main dfi_url_model_min_samples '200'
+	config_get url_min_positives main dfi_url_model_min_positives '20'
+	config_get_bool url_learn main dfi_url_model_learn 1
+	config_get learn_max main dfi_learn_max '120'
+	config_get auto_min_holdout main dfi_auto_min_holdout '100'
+	config_get auto_min_precision main dfi_auto_min_precision '0.85'
+	config_get auto_min_recall main dfi_auto_min_recall '0.50'
+	config_get auto_min_accuracy main dfi_auto_min_accuracy '0.85'
+	config_get assoc_window main dfi_assoc_window '60s'
+	config_get assoc_max main dfi_assoc_max '2000'
+	config_get_bool assoc_block main dfi_assoc_block 0
+	config_get_bool assoc_cross_ip main dfi_assoc_cross_ip 0
+	config_get assoc_min_score main dfi_assoc_min_score '80'
+	config_get media_evidence main media_tap_out '/tmp/netsanitizer-media/verdicts.jsonl'
+	config_get_bool security_c2_block main security_c2_block 0
+	config_get security_c2_block_ttl main security_c2_block_ttl '1800'
+	config_get security_c2_min_score main security_c2_min_score '90'
+	config_get security_c2_min_reputation main security_c2_min_reputation '85'
+	config_get security_c2_min_events main security_c2_min_events '6'
+	config_get_bool security_c2_allow_cloud_periodic main security_c2_allow_cloud_periodic 0
+	config_get tz main timezone 'Asia/Shanghai'
+	[ -n "$tz" ] || tz=Asia/Shanghai
+	case "$mode" in learn|shadow|block|auto) ;; *) mode=learn ;; esac
+	case "$url_mode" in shadow|enforce) ;; *) url_mode=shadow ;; esac
+	case "$min_score" in ''|*[!0-9]*) min_score=50 ;; esac
+	case "$top" in ''|*[!0-9]*) top=200 ;; esac
+	case "$min_samples" in ''|*[!0-9]*) min_samples=300 ;; esac
+	case "$min_positives" in ''|*[!0-9]*) min_positives=30 ;; esac
+	case "$learn_max" in ''|*[!0-9]*) learn_max=120 ;; esac
+	case "$gbdt_weight" in ''|*[!0-9.]*) gbdt_weight=0.3 ;; esac
+	# 只在 0 < weight <= 1 时启用树模型；写错或留空时退回纯线性，不影响启动。
+	awk -v w="$gbdt_weight" 'BEGIN{exit !(w+0>0 && w+0<=1)}' || gbdt_weight=0
+	[ -s "$gbdt_model" ] || gbdt_weight=0
+	case "$assoc_window" in *[smhd]) ;; *) assoc_window=60s ;; esac
+	case "$assoc_max" in ''|*[!0-9]*) assoc_max=2000 ;; esac
+	case "$assoc_min_score" in ''|*[!0-9]*) assoc_min_score=80 ;; esac
+	mkdir -p "$out"
+	# 模型放 /tmp 避免频繁写闪存；重启时从 /etc/netsanitizer 的持久副本恢复已学样本。
+	if [ ! -s "$model" ] && [ -s /etc/netsanitizer/dfi-model.json ]; then
+		cp /etc/netsanitizer/dfi-model.json "$model"
+		log "dfi model restored from /etc/netsanitizer/dfi-model.json"
+	fi
+	if [ ! -s "$url_model" ] && [ -s /etc/netsanitizer/dfi-url-model.json ]; then
+		cp /etc/netsanitizer/dfi-url-model.json "$url_model"
+		log "dfi url model restored from /etc/netsanitizer/dfi-url-model.json"
+	fi
+	# 自适应阈值/基线也在 /tmp：不恢复会让每次重启回到 uci 默认 0.88，
+	# 已经 tune 过的判据（例如 0.016）要重新学几十轮，这段时间的放行/拦截全是错的。
+	for f in threshold.json baseline.json candidate-hits.jsonl; do
+		if [ ! -s "$out/$f" ] && [ -s "/etc/netsanitizer/dfi-$f" ]; then
+			cp "/etc/netsanitizer/dfi-$f" "$out/$f"
+			log "dfi $f restored from /etc/netsanitizer/dfi-$f"
+		fi
+	done
+	logfile="/var/log/netsanitizer-dfi.log"
+	touch "$logfile"
+	log "start dfi $mode: flow_dir=$flow_dir out=$out min_score=$min_score model=$model"
+	procd_open_instance "netsanitizer-dfi"
+	procd_set_param command /bin/sh -c "exec '$bin' -flow-dir '$flow_dir' -out-dir '$out' -status '$out/status.json' -model '$model' -block '$block' -shadow-log '$shadow_log' -block-events '$block_events' -dns-map '$dns_map' -quic-sni '$quic_sni' -focus '$focus_file' -mode '$mode' -interval '$interval' -closed-interval '$closed_interval' -min-score '$min_score' -top '$top' -min-samples '$min_samples' -min-positives '$min_positives' -block-threshold '$threshold' -gbdt-model '$gbdt_model' -gbdt-weight '$gbdt_weight' -url-model '$url_model' -url-candidates '$url_candidates' -url-model-mode '$url_mode' -url-threshold '$url_threshold' -url-min-samples '$url_min_samples' -url-min-positives '$url_min_positives' -url-learn='$url_learn' -learn-max '$learn_max' -auto-min-holdout '$auto_min_holdout' -auto-min-precision '$auto_min_precision' -auto-min-recall '$auto_min_recall' -auto-min-accuracy '$auto_min_accuracy' -assoc-window '$assoc_window' -assoc-max '$assoc_max' -assoc-block='$assoc_block' -assoc-cross-ip='$assoc_cross_ip' -assoc-min-score '$assoc_min_score' -media-evidence '$media_evidence' >>'$logfile' 2>&1"
+	procd_set_param env TZ="$tz"
+	procd_set_param respawn 3600 5 0
+	procd_set_param limits nofile="65536 65536"
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+
+	# C2/外联异常仍由旧安全版 DFI 的 securityban 引擎负责；新版 DFI 只做
+	# 线性+GBDT 广告判定，避免把安全能力绑在模型升级上。sidecar 独立
+	# out-dir，不参与主 block.json，只维护 /tmp/netsanitizer-security。
+	if [ -x "$sec_bin" ]; then
+		mkdir -p "$sec_out"
+		sec_logfile="/var/log/netsanitizer-dfi-security.log"
+		touch "$sec_logfile"
+		log "start dfi security sidecar: $sec_bin out=$sec_out"
+		procd_open_instance "netsanitizer-dfi-security"
+		procd_set_param command /bin/sh -c "exec '$sec_bin' -flow-dir '$flow_dir' -out-dir '$sec_out' -status '$sec_out/status.json' -model '$sec_out/model.json' -block '$sec_out/block.json' -shadow-log '$sec_out/shadow.jsonl' -block-events '$block_events' -dns-map '$dns_map' -quic-sni '$quic_sni' -focus '$focus_file' -mode block -interval 5s -closed-interval 60s -min-score '$min_score' -top 50 -min-samples '$min_samples' -min-positives '$min_positives' -block-threshold '$threshold' -learn-max 0 -assoc-window '$assoc_window' -assoc-max 500 -assoc-block=0 -assoc-cross-ip=0 -assoc-min-score '$assoc_min_score' -media-evidence '' -security-status '/tmp/netsanitizer-security/c2-local.json' -security-block='$security_c2_block' -security-block-ttl '${security_c2_block_ttl}s' -security-min-score '$security_c2_min_score' -security-min-reputation '$security_c2_min_reputation' -security-min-events '$security_c2_min_events' -security-allow-cloud-periodic='$security_c2_allow_cloud_periodic' >>'$sec_logfile' 2>&1"
+		procd_set_param env TZ="$tz"
+		procd_set_param respawn 3600 5 0
+		procd_set_param limits nofile="65536 65536"
+		procd_set_param stdout 0
+		procd_set_param stderr 0
+		procd_close_instance
+	else
+		log "dfi security sidecar skipped: $sec_bin missing"
+	fi
+}
+
+# N100 核显媒体旁路：只采样并写结论，不参与拦截；默认关闭，验证 VAAPI 后再开。
+start_media_tap() {
+	local on bin out spool status db chroot ffmpeg device jobs fps seconds timeout
+	config_get_bool on main media_tap_enabled 0
+	[ "$on" = "1" ] || return 0
+	config_get bin main media_tap_bin '/usr/bin/netsanitizer-media-tap'
+	[ -x "$bin" ] || { log "media_tap_enabled=1 but $bin missing"; return 0; }
+	config_get out main media_tap_out '/tmp/netsanitizer-media/verdicts.jsonl'
+	config_get spool main media_tap_spool '/tmp/netsanitizer-media/candidates.jsonl'
+	config_get status main media_tap_status '/tmp/netsanitizer-media/status.json'
+	config_get db main media_fingerprint_db '/etc/netsanitizer/media-fingerprints.jsonl'
+	config_get chroot main media_tap_chroot '/opt/alpine'
+	config_get ffmpeg main media_tap_ffmpeg '/usr/bin/ffmpeg'
+	config_get device main media_tap_device '/dev/dri/renderD128'
+	config_get jobs main media_tap_jobs '2'
+	config_get fps main media_tap_fps '2'
+	config_get seconds main media_tap_seconds '4'
+	config_get timeout main media_tap_timeout '25s'
+	mkdir -p /tmp/netsanitizer-media
+	# Alpine rootfs 只用于 ffmpeg/Intel media driver；必须把 /dev/dri 暴露给 chroot。
+	if [ -d "$chroot" ]; then
+		[ -d "$chroot/dev" ] || mkdir -p "$chroot/dev"
+		[ -d "$chroot/sys" ] || mkdir -p "$chroot/sys"
+		[ -d "$chroot/proc" ] || mkdir -p "$chroot/proc"
+		[ -d "$chroot/etc" ] || mkdir -p "$chroot/etc"
+		[ -e "$chroot/etc/resolv.conf" ] || : > "$chroot/etc/resolv.conf"
+		[ -e "$chroot/etc/hosts" ] || : > "$chroot/etc/hosts"
+		grep -q " $chroot/dev " /proc/mounts 2>/dev/null || mount --bind /dev "$chroot/dev" 2>/dev/null
+		grep -q " $chroot/sys " /proc/mounts 2>/dev/null || mount --bind /sys "$chroot/sys" 2>/dev/null
+		grep -q " $chroot/proc " /proc/mounts 2>/dev/null || mount -t proc proc "$chroot/proc" 2>/dev/null
+		# ffmpeg 拉取签名 URL 需要 DNS；chroot 内没有 resolv.conf 会解析失败。
+		grep -q " $chroot/etc/resolv.conf " /proc/mounts 2>/dev/null || mount --bind /etc/resolv.conf "$chroot/etc/resolv.conf" 2>/dev/null
+		grep -q " $chroot/etc/hosts " /proc/mounts 2>/dev/null || mount --bind /etc/hosts "$chroot/etc/hosts" 2>/dev/null
+		[ -x "$chroot$ffmpeg" ] || log "media-tap: ffmpeg missing at $chroot$ffmpeg"
+	fi
+	log "start media-tap shadow: spool=$spool out=$out chroot=$chroot"
+	procd_open_instance "netsanitizer-media-tap"
+	procd_set_param command /bin/sh -c "exec '$bin' -daemon -spool '$spool' -out '$out' -status '$status' -db '$db' -chroot '$chroot' -ffmpeg '$ffmpeg' -device '$device' -jobs '$jobs' -fps '$fps' -seconds '$seconds' -timeout '$timeout' >>/var/log/netsanitizer-media-tap.log 2>&1"
+	procd_set_param respawn 3600 5 0
+	procd_set_param limits nofile="1024 1024"
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}
+
+sync_hls_rules() {
+	local v f
+	config_get v main hls_custom_rules ''
+	f=/etc/netsanitizer/rules.d/99-hls-custom.txt
+	if [ -n "$v" ]; then
+		printf '%s\n' "$v" > "$f.tmp" && mv "$f.tmp" "$f"
+		log "hls custom rules synced to $f"
+	else
+		rm -f "$f"
+	fi
+}
+
+# IPS Rust 侧车：公开 IP 情报 + 行为封禁；nft 表由侧车自己维护，不接管转发。
+start_ips_engine() {
+	local on bin mode logfile tz
+	config_get_bool on main ips_enabled 1
+	[ "$on" = "1" ] || return 0
+	config_get bin main ips_bin '/usr/bin/netsanitizer-ips'
+	if [ ! -x "$bin" ]; then
+		log "ips_enabled=1 but $bin missing"
+		return 0
+	fi
+	config_get mode main ips_mode 'shadow'
+	config_get tz main timezone 'Asia/Shanghai'
+	[ -n "$tz" ] || tz=Asia/Shanghai
+	mkdir -p /tmp/netsanitizer-ips
+	logfile="/var/log/netsanitizer-ips.log"
+	touch "$logfile"
+	log "start ips mode=$mode"
+	procd_open_instance "netsanitizer-ips"
+	procd_set_param command /bin/sh -c "exec '$bin' --config /etc/config/netsanitizer >>'$logfile' 2>&1"
+	procd_set_param env TZ="$tz"
+	procd_set_param respawn 3600 5 0
+	procd_set_param limits nofile="65536 65536"
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}
+
+# YARA-X Rust 侧车：只做有界响应体内容检测；默认关闭，开启后默认 shadow。
+start_yara_engine() {
+	local on bin mode rules socket status maxkb timeout logfile tz
+	config_get_bool on main yara_enabled 0
+	[ "$on" = "1" ] || return 0
+	config_get bin main yara_bin '/usr/bin/netsanitizer-yara'
+	if [ ! -x "$bin" ]; then
+		log "yara_enabled=1 but $bin missing"
+		return 0
+	fi
+	config_get mode main yara_mode 'shadow'
+	config_get rules main yara_rules_dir '/etc/netsanitizer/yara'
+	config_get socket main yara_socket '/tmp/netsanitizer-yara.sock'
+	config_get status main yara_status '/tmp/netsanitizer-yara/status.json'
+	config_get maxkb main yara_max_kb '5120'
+	config_get timeout main yara_timeout_ms '150'
+	config_get tz main timezone 'Asia/Shanghai'
+	[ -n "$tz" ] || tz=Asia/Shanghai
+	mkdir -p "$rules" /tmp/netsanitizer-yara
+	logfile="/var/log/netsanitizer-yara.log"
+	touch "$logfile"
+	log "start yara mode=$mode rules=$rules"
+	procd_open_instance "netsanitizer-yara"
+	procd_set_param command /bin/sh -c "exec '$bin' --rules '$rules' --socket '$socket' --status '$status' --log '$logfile' --mode '$mode' --max-kb '$maxkb' --timeout-ms '$timeout' >>'$logfile' 2>&1"
+	procd_set_param env TZ="$tz"
+	procd_set_param respawn 3600 5 0
+	procd_set_param limits nofile="65536 65536"
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}
+
+# 策略候选安全阀：常驻扫描已晋级规则，放行异常自动回滚；只在规则文件
+# 内容变化时触发 reload，不依赖 LuCI 页面是否打开。
+start_policy_watch() {
+	local bin store out interval
+	config_get bin main policy_bin '/usr/bin/netsanitizer-policy'
+	[ -x "$bin" ] || return 0
+	config_get store main policy_store '/etc/netsanitizer/policy-candidates.json'
+	config_get out main policy_auto_rules '/etc/netsanitizer/rules.d/95-policy-auto.list'
+	config_get interval main policy_watch_interval '60'
+	case "$interval" in ''|*[!0-9]*) interval=60 ;; esac
+	mkdir -p /etc/netsanitizer/rules.d
+	log "start policy watch every ${interval}s -> $out"
+	procd_open_instance "netsanitizer-policy-watch"
+	procd_set_param command /bin/sh -c "exec '$bin' -store '$store' watch -out '$out' -interval '${interval}s' -reload 'ubus call netsanitizer reload' >>/var/log/netsanitizer-policy.log 2>&1"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}
+
+start_service() {
+	config_load netsanitizer
+
+	local enabled edge_owner
+	config_get_bool enabled main enabled 0
+	if [ "$enabled" != "1" ]; then
+		log "disabled by uci"
+		return 0
+	fi
+	# edge_owner=go：网络边缘/TLS MITM/H3 固定由 Go 实例接管，Rust 只保留
+	# netsanitizer-engine sidecar 做规则/语义解析。用于消除双边缘同时接管同一流量。
+	config_get edge_owner main edge_owner 'auto'
+
+	mkdir -p /etc/netsanitizer/certs /etc/netsanitizer/cache /etc/netsanitizer/rules.d /etc/netsanitizer/snapshots
+	sync_hls_rules
+	cleanup_tmp
+	rotate_logs
+	touch /var/log/netsanitizer.log
+	[ -f /etc/netsanitizer/passthrough.list ] || touch /etc/netsanitizer/passthrough.list
+	[ -f /etc/netsanitizer/decrypt.list ] || touch /etc/netsanitizer/decrypt.list
+	[ -f /etc/netsanitizer/go-decrypt.list ] || touch /etc/netsanitizer/go-decrypt.list
+
+	/etc/init.d/netsanitizer enable >/dev/null 2>&1
+
+	resolve_modes
+	build_ports
+	compute_memlimit
+	compute_gomaxprocs
+	# 上一次运行/缩容可能留下旧的 /tmp/netsanitizer-*.status；mergeStatus 会误当成
+	# 仍存活的实例重复累加。启动时统一清掉，各实例会在 3 秒内重建自己的状态。
+	# CNAME 共享表也清掉：进程刚起步，旧表可能包含已经失效的域名链；DNS 会重新观察。
+	rm -f /tmp/netsanitizer-*.status /tmp/netsanitizer-cname.tsv
+	# 边缘归属必须在写 nft 之前定下来：nft 的 tproxy/H3 目标端口、
+	# dnsmasq 上游都要按 EDGE_KIND 生成。
+	resolve_edge_plan
+	apply_firewall
+
+	# quic_mode=mitm 时只让实例 0 监听 UDP（nft 已把 UDP/443 redirect 到该端口）。
+	# 边缘归 Rust 时 H3 由 Rust 边缘接管，Go 不再绑定 UDP，避免两个进程抢 18443。
+	local qm qp
+	config_get qm main quic_mode 'block'
+	config_get qp main quic_port '18443'
+	case "$qp" in ''|*[!0-9]*) qp=18443 ;; esac
+	if [ "$qm" = "mitm" ] && [ "$EDGE_KIND" = "go" ]; then
+		H3_ARGS="-h3 -h3-listen '[::]:$qp'"
+		tune_quic_buffers
+	else
+		H3_ARGS=""
+	fi
+
+	export GOGC=100
+
+	start_html
+	start_engine
+	start_flow_observer
+	start_dfi_observer
+	start_dfi_persist
+	start_media_tap
+	start_ips_engine
+	start_yara_engine
+	start_policy_watch
+
+	local idx=0 total p pm
+	total=$(count_ports)
+	config_get pm main process_mode 'multi'
+	case "$EFFECTIVE_MODE" in
+		rust-solo)
+			# 单架构 Rust：不上 Go TLS 边缘，只起动作助手。
+			start_action_helper
+			log "started Go action helper for rust-solo"
+			;;
+		*)
+			if [ "$pm" = "single" ]; then
+				start_single
+				log "started single process: $PORTS"
+			elif [ "$pm" = "ab" ]; then
+				start_ab
+				log "started ab process pair: $PORTS"
+			else
+				for p in $PORTS; do
+					if [ "$idx" = "0" ]; then
+						start_instance "$p" "$idx" "$total" 1
+					else
+						start_instance "$p" "$idx" "$total" 0
+					fi
+					idx=$((idx + 1))
+				done
+				log "started $total instance(s): $PORTS"
+			fi
+			;;
+	esac
+
+	# 边缘/熔断/看门狗/guard 是独立 procd 服务，必须由主服务统一拉起，
+	# 否则停止主服务后它们仍会被 procd respawn 拉起（“停止后自动启动”）。
+	# 边缘归属已由 resolve_edge_plan 在写 nft 之前定好（含二进制缺失/端口撞车的
+	# 回落），这里只按 EDGE_KIND 决定是否拉起 Rust 边缘，不再重复判断。
+	if [ "$EDGE_KIND" = "rust" ]; then
+		[ -x /etc/init.d/netsanitizer-edge ] && /etc/init.d/netsanitizer-edge start >/dev/null 2>&1
+		[ -x /etc/init.d/netsanitizer-edge-watch ] && /etc/init.d/netsanitizer-edge-watch start >/dev/null 2>&1
+	fi
+	# 双架构下守卫常驻：Go 接管期间也必须有人在看，否则 Go 再挂就彻底没人兜底
+	# （这正是之前“单向熔断”的漏洞）。单架构没有备用边缘，不启。
+	if [ "$ARCH_MODE" = "dual" ] && [ -x /etc/init.d/netsanitizer-edge-supervisor ]; then
+		/etc/init.d/netsanitizer-edge-supervisor start >/dev/null 2>&1
+	fi
+	[ -x /etc/init.d/netsanitizer-guard ] && /etc/init.d/netsanitizer-guard start >/dev/null 2>&1
+
+	# 记录本次实际部署的组件版本与 md5；服务起来后异步做一次体检。
+	# 清单用于后续健康检查核对“磁盘组件是否被替换”，不阻塞启动。
+	if [ -x /usr/bin/netsanitizer-manifest ]; then
+		/usr/bin/netsanitizer-manifest >/dev/null 2>&1
+	fi
+	rm -f /tmp/netsanitizer-health.json
+	( detach_procd_lock; sleep 10; [ -x /usr/bin/netsanitizer-health ] && /usr/bin/netsanitizer-health >/dev/null 2>&1 ) &
+	rm -f /tmp/netsanitizer-rules-audit.json
+	( detach_procd_lock; sleep 20; [ -x /usr/bin/netsanitizer-rules-audit ] && /usr/bin/netsanitizer-rules-audit -dir /etc/netsanitizer/rules.d -log /var/log/netsanitizer.log -stats '/etc/netsanitizer/stats-*.json' -out /tmp/netsanitizer-rules-audit.json >/tmp/netsanitizer-rules-audit.log 2>&1 ) &
+
+	dns_redirect_schedule
+}
+
+stop_service() {
+	local sock out model html_sock
+	# 先停独立的边缘/熔断/看门狗/guard，避免主服务停止后它们仍被 procd
+	# respawn，形成“点击停止过一会又自动启动”。顺序按依赖倒序。
+	for s in netsanitizer-edge netsanitizer-edge-supervisor netsanitizer-edge-watch netsanitizer-guard; do
+		[ -x "/etc/init.d/$s" ] && /etc/init.d/"$s" stop >/dev/null 2>&1
+	done
+	config_get sock main engine_socket '/tmp/netsanitizer-engine.sock'
+	config_get out main flow_out_dir '/tmp/netsanitizer-flow'
+	config_get model main dfi_model "/tmp/netsanitizer-dfi/model.json"
+	config_get url_model main dfi_url_model "/tmp/netsanitizer-dfi/url-model.json"
+	# 把最新模型落盘到 /etc，避免重启/升级丢失学习样本。
+	[ -s "$model" ] && cp "$model" /etc/netsanitizer/dfi-model.json
+	[ -s "$url_model" ] && cp "$url_model" /etc/netsanitizer/dfi-url-model.json
+	dfi_save
+	rm -f "$sock"
+	rm -f "$out/status.json"
+	if edge_switching; then
+		# 切换途中的 restart：保留过滤上游（两个边缘的 DNS 都在 dnsmasq 里），
+		# 不还原成公网 DNS，避免出现“无过滤窗口”。
+		log "edge switching in progress; keep filtered dns upstream (skip restore)"
+	else
+		dns_redirect_restore
+	fi
+	remove_firewall
+	nft delete table inet netsanitizer_edge_dns 2>/dev/null
+	nft delete table inet netsanitizer_guard 2>/dev/null
+	# 兜底：procd 之外的残留（例如手工 setsid 启动的进程）只清理本插件进程。
+	for pat in netsanitizer-edge netsanitizer-edge-supervisor netsanitizer-edge-watch netsanitizer-guard netsanitizer-flow-rs netsanitizer-dfi-rs netsanitizer-media-tap netsanitizer-html; do
+		for pid in $(ps w | awk -v p="$pat" '$0 ~ p && $0 !~ "awk" {print $1}'); do
+			kill "$pid" 2>/dev/null
+		done
+	done
+	rm -f /tmp/netsanitizer*.status /var/run/netsanitizer*.pid
+	# 净化 sidecar 的 socket 由 procd 实例退出时自己删；手工启动的残留进程被
+	# 上面 kill 掉后不会再删，这里兜底清掉，避免下次启动探测到“陈旧的活 socket”。
+	config_get html_sock main html_clean_socket '/tmp/netsanitizer-html.sock'
+	rm -f "$html_sock"
+	log "stopped"
+}
+
+# dfi_save 把 DFI 在 /tmp 里的学习状态同步到 /etc，避免断电/被杀进程时丢
+# 模型与自适应阈值。stop_service 与周期任务都会调用，内容未变则跳过写入。
+dfi_save() {
+	config_load netsanitizer
+	local out f
+	config_get out main dfi_out_dir '/tmp/netsanitizer-dfi'
+	[ -d "$out" ] || return 0
+	for f in model.json url-model.json threshold.json baseline.json candidate-hits.jsonl; do
+		[ -s "$out/$f" ] || continue
+		cmp -s "$out/$f" "/etc/netsanitizer/dfi-$f" 2>/dev/null && continue
+		cp -f "$out/$f" "/etc/netsanitizer/dfi-$f.new" 2>/dev/null || continue
+		mv -f "/etc/netsanitizer/dfi-$f.new" "/etc/netsanitizer/dfi-$f" 2>/dev/null
+	done
+	return 0
+}
+
+# 周期同步：procd 只管进程，进程被 OOM/kill 时 stop_service 不会跑。
+start_dfi_persist() {
+	# busybox 不一定带 pgrep，用 ps 匹配；已有守护就不重复起。
+	ps w 2>/dev/null | grep -q "[n]etsanitizer dfi_save" && return 0
+	( detach_procd_lock
+	  setsid /bin/sh -c 'while :; do sleep 300; /etc/init.d/netsanitizer dfi_save >/dev/null 2>&1; done' \
+		>/dev/null 2>&1 ) &
+}
+
+reload_service() {	# uci commit netsanitizer 触发的 reload 走热载而非 stop/start：
+	# 需要重启的关键配置（dns_mode/quic_mode/process_mode 等）由 LuCI 前端
+	# 显式 callInit('netsanitizer','restart') 落地；sub_hours/stats_days 等纯配置
+	# 不该因此全量重启断流。规则/名单/SNI/语义都走 SIGHUP 热载。
+	config_load netsanitizer
+	local enabled
+	config_get_bool enabled main enabled 0
+	if [ "$enabled" != "1" ]; then
+		# 「启用服务」被关掉时 reload 必须真的停：热载不读这个开关，会让进程一直跑，
+		# 用户看到的就是「设置里关了服务，NetSanitizer 还在过滤」。
+		# 不能在 reload 里直接调 /etc/init.d/netsanitizer stop：reload 自己正持有
+		# procd flock，子调用会卡在同一把锁上。交给已关掉锁 fd 的后台子壳，等本进程
+		# 退出释放锁后再停。
+		log "reload: disabled by uci, scheduling stop"
+		( detach_procd_lock; sleep 2; /etc/init.d/netsanitizer stop >/dev/null 2>&1 ) &
+		return 0
+	fi
+	ubus call netsanitizer reload >/dev/null 2>&1
+}
+
+service_triggers() {
+	procd_add_reload_trigger "netsanitizer"
+}

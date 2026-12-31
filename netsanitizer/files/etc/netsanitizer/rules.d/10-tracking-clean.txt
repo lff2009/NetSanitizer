@@ -1,0 +1,33 @@
+# 追踪参数剥离（隐身份模式 批1，2026-12-30）
+# 只剥纯营销/点击归因参数，走引擎原生 $removeparam（请求时改写上游 URL）。
+# 红线：签名与鉴权类参数绝不剥离——sign / token / expires / timestamp / nonce /
+# X-Bogus / a_bogus / msToken / verifyFp / sig / auth_key 等，剥了会让视频与 API 直接 403。
+# 本文件不按站点区分，全站生效；如需放行用 @@ 例外。
+*$removeparam=/^utm_/
+*$removeparam=fbclid
+*$removeparam=gclid
+*$removeparam=gclsrc
+*$removeparam=dclid
+*$removeparam=msclkid
+*$removeparam=yclid
+*$removeparam=wbraid
+*$removeparam=gbraid
+*$removeparam=_openstat
+*$removeparam=_hsenc
+*$removeparam=_hsmi
+*$removeparam=mkt_tok
+*$removeparam=vero_id
+*$removeparam=oly_anon_id
+*$removeparam=oly_enc_id
+*$removeparam=igshid
+*$removeparam=cmpid
+*$removeparam=ref_src
+*$removeparam=ref_url
+# 国内常见分享/推广归因（只影响来源统计，不影响资源读取与播放）
+*$removeparam=spm
+*$removeparam=scm
+*$removeparam=vd_source
+*$removeparam=share_source
+*$removeparam=share_medium
+*$removeparam=share_plat
+*$removeparam=share_session_id

@@ -1,0 +1,4 @@
+! NetSanitizer 规则冲突治理：覆盖订阅里的裸全局例外
+! pgpartner.com 属于广告网络，ABP / AdGuard 同时给出 @@||pgpartner.com^ 与 ||pgpartner.com^。
+! 用 $important 让阻断优先，避免整站被全局例外放行。
+||pgpartner.com^$important

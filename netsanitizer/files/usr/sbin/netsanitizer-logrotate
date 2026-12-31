@@ -1,0 +1,23 @@
+#!/bin/sh
+# NetSanitizer 日志与证据轮转（copytruncate，不打断已打开文件的进程）
+# 由 cron 周期调用。日志 8MB、证据 4MB，只保留一个 .1 备份。
+rotate() {
+	f="$1"; limit="$2"
+	[ -f "$f" ] || return 0
+	sz=$(wc -c < "$f" 2>/dev/null) || return 0
+	[ -n "$sz" ] || return 0
+	[ "$sz" -gt $((limit * 1024 * 1024)) ] || return 0
+	cp -f "$f" "$f.1" 2>/dev/null || return 0
+	: > "$f"
+}
+for f in /var/log/netsanitizer.log /var/log/netsanitizer-flow.log /var/log/netsanitizer-dfi.log \
+         /var/log/netsanitizer-dfi-security.log /var/log/netsanitizer-ips.log /var/log/netsanitizer-yara.log \
+         /var/log/netsanitizer-media-tap.log /var/log/netsanitizer-guard.log /var/log/netsanitizer-init.log; do
+	rotate "$f" 8
+done
+for f in /tmp/netsanitizer-block-events.jsonl /tmp/netsanitizer-dfi/allow.jsonl \
+         /tmp/netsanitizer-security/events.jsonl /tmp/netsanitizer-cross-focus.jsonl \
+         /tmp/netsanitizer-dfi/shadow.jsonl /tmp/netsanitizer-dfi-security/shadow.jsonl \
+         /tmp/netsanitizer-media/verdicts.jsonl /tmp/netsanitizer-media/candidates.jsonl; do
+	rotate "$f" 4
+done

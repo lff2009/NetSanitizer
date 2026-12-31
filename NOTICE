@@ -1,0 +1,33 @@
+# 第三方组件与数据声明
+
+本仓库以 **MIT** 许可发布（见 [LICENSE](LICENSE)），但不包含也不改变第三方组件的许可证。
+
+## Go 依赖
+
+见 `netsanitizer/src/go.mod`，源码随仓库放在 `third_party/`（离线构建）。主要组件：
+
+| 组件 | 用途 | 许可证 |
+| --- | --- | --- |
+| `github.com/quic-go/quic-go` | HTTP/3、QUIC 边缘 | MIT |
+| `github.com/andybalholm/brotli` | brotli 解码 | MIT |
+| `github.com/klauspost/compress` | gzip / zstd / snappy / s2 解码 | BSD-3-Clause |
+| `github.com/refraction-networking/utls` | Chrome TLS 指纹回源 | BSD-3-Clause |
+| `github.com/cloudflare/circl` | 后量子/椭圆曲线 | BSD-3-Clause |
+| `golang.org/x/net`、`golang.org/x/text` | HTTP/2、字符集 | BSD-3-Clause |
+
+## Rust 依赖
+
+见 `rust/Cargo.lock`，主要 crates：`tokio`、`rustls`、`h2`、`h3`/`quinn`、`hyper`、`serde`、`regex`、`encoding_rs`、`ahash`、`yara-x`、`lol_html` 等，各自按其 crate 声明的许可证（多为 MIT / Apache-2.0 / MIT-Apache 双许可）分发。
+
+## 数据与规则
+
+- `ip2region` 离线 IP 库：数据文件 `luci-app-netsanitizer/root/usr/share/netsanitizer/ip2region_v4.xdb`，许可证见同目录 `ip2region.LICENSE.md`（Apache-2.0）。
+- 默认规则订阅源（AdGuard 官方过滤器、firehol/ipsum 情报源等）：版权与许可归各规则作者所有，由使用者在本机拉取与解析。
+- 仓库内的规则片段（`netsanitizer/files/etc/netsanitizer/rules.d/`）为本项目自写规则，随 MIT 发布。
+- 项目中出现的第三方域名、产品名仅用于过滤规则与测试用例的识别，商标归各自所有者。
+
+## 说明
+
+- 本仓库不包含任何证书、私钥、CA 数据、用户配置、日志与内网地址。
+- 默认配置不预置任何第三方或私有上游服务器地址（`upstream_proxy` 为空、`upstream_proxy_enable=0`）。
+- `dist/` 下的安装包是二进制分发物，其中各二进制的许可证同上。

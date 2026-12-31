@@ -1,0 +1,68 @@
+# 强制直通（不解密）的域名，每行一个后缀。
+# 用于证书固定、mTLS、金融/政务类站点。
+# 示例：
+# example-bank.com
+# payment.example.com
+
+# 微信（WeChat）：登录/收发包、小程序容器、静态图片与头像
+weixin.qq.com
+weixin.qq.com.cn
+wechat.com
+wx.qq.com
+weixinbridge.com
+servicewechat.com
+wxs.qq.com
+qpic.cn
+qlogo.cn
+gtimg.cn
+
+# 豆包桌面客户端：心跳/配置域名走直通，避免 MITM/证书固定导致离线
+opt.doubao.com
+# 豆包 HTTP DNS（解析 opt/mcs/www/api5-normal 等域名），必须直通
+dig.bdurl.net
+
+# QQ 农场小程序（腾讯游戏 / Qzone 应用）
+nc.qq.com
+nc.qzone.qq.com
+qzone.qq.com
+game.qq.com
+
+# Google 输入法/自动填充：功能性域名，走直通避免 MITM 握手失败
+inputtools.google.com
+content-autofill.googleapis.com
+# Chrome 遥测/崩溃上报：上游 h2 偶发 COMPRESSION_ERROR，直通避免 502
+clients4.google.com
+clients2.google.com
+clients3.google.com
+clients6.google.com
+android.clients.google.com
+oauthaccountmanager.googleapis.com
+optimizationguide-pa.googleapis.com
+update.googleapis.com
+
+# B 站直播聊天 WebSocket：MITM 下会 EOF，直通不影响视频广告过滤
+broadcast.chat.bilibili.com
+
+# 红果短剧/番茄内容 API：需要解密后执行 disable_insert_ad set 规则，
+# 因此 fqnovel.com 保持可解密；仅视频 CDN 与封面 CDN 直通。
+# zijieapi.com 下混有大量字节 API，整体直通避免误伤。
+zijieapi.com
+# 红果封面/签名图 CDN：证书固定，MITM 会 handshake-failed 并触发站点看门狗反复直通
+fqnovelpic.com
+# 红果视频 CDN：非标端口（9305/4430/22443/5218）由路由器发起 upstream 会超时，
+# 客户端直连正常；MITM 会导致首个视频后全部打不开。广告由 API set 规则负责。
+qznovelvod.com
+# 字节风控/网络 SDK：不是广告，MITM 或 SNI 拦截会导致红果首个视频后全部打不开
+mssdk.bytedance.com
+mssdk-bu.bytedance.com
+mssdk.volces.com
+
+# OOPZ 语音（Agora RTC）：UDP 8443 媒体与 TLS 信令走直通，避免 H3/TLS 接管打断语音
+oopz.cn
+agora.io
+agoraio.cn
+sd-rtn.com
+
+# WeGame 客户端（微博客户端同类）：证书固定导致 MITM 握手失败，界面/资源域直通
+wegame.gtimg.com
+www.wegame.com.cn

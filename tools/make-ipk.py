@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""把本仓库组装成 OpenWrt .ipk（不需要 OpenWrt SDK）。
+
+用法:
+    python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r218 [--out dist]
+
+数据来源全部是仓库内已有内容：
+    netsanitizer/files/          -> /
+    luci-app-netsanitizer/root/  -> /
+    luci-app-netsanitizer/htdocs/luci-static/ -> /www/luci-static/
+再把 /usr/bin 下的 netsanitizerd-full(.a/.b) 软链与 A/B 槽补齐。
+"""
+import argparse
+import hashlib
+import io
+import os
+import re
+import shutil
+import tarfile
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PKG = os.path.join(ROOT, "netsanitizer")
+LUCI = os.path.join(ROOT, "luci-app-netsanitizer")
+
+CONFFILES = """\
+/etc/config/netsanitizer
+/etc/config/netsanitizer_guard
+/etc/netsanitizer/passthrough.list
+/etc/netsanitizer/decrypt.list
+/etc/netsanitizer/go-decrypt.list
+/etc/netsanitizer/sni_block.txt
+/etc/netsanitizer/media-fingerprints.jsonl
+/etc/netsanitizer/rules.d/50-doh.txt
+/etc/netsanitizer/rules.d/99-ad-gaps.txt
+/etc/netsanitizer/rules.d/99-infra-allow.txt
+/etc/netsanitizer/rules.d/99-hongguo.txt
+"""
+
+DEPENDS = "libc, ca-bundle, ip-full, kmod-nft-tproxy, nftables-json, openssl-util, zoneinfo-core"
+
+POSTINST = """#!/bin/sh
+# NetSanitizer %(ver)s
+if [ -z "${IPKG_INSTROOT}" ]; then
+	/etc/init.d/netsanitizer enable >/dev/null 2>&1
+	/etc/init.d/netsanitizer-guard enable >/dev/null 2>&1
+	mkdir -p /etc/netsanitizer
+	echo "%(ver)s" > /etc/netsanitizer/version
+	echo "%(commit)s" > /etc/netsanitizer/build_commit
+	echo "%(buildtime)s" > /etc/netsanitizer/build_time
+	/etc/init.d/netsanitizer restart >/dev/null 2>&1
+fi
+exit 0
+"""
+
+POSTRM = """#!/bin/sh
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+	[ -x /etc/init.d/netsanitizer ] && /etc/init.d/netsanitizer stop >/dev/null 2>&1
+	[ -x /etc/init.d/netsanitizer-guard ] && /etc/init.d/netsanitizer-guard stop >/dev/null 2>&1
+	rm -f /etc/rc.d/*netsanitizer*
+	rm -rf /tmp/netsanitizer* /var/run/netsanitizer* /var/log/netsanitizer*
+fi
+exit 0
+"""
+
+EXEC_PATH_HINTS = ("/usr/bin/", "/usr/sbin/", "/etc/init.d/", "/usr/libexec/",
+                   "/etc/uci-defaults/", "/etc/hotplug.d/", "/usr/share/rpcd/")
+
+# 安装包里需要建的软链（Windows 上没权限建符号链接，直接在 tar 里写链接条目）
+SYMLINKS = {"./usr/bin/netsanitizerd-full": "/usr/bin/netsanitizerd"}
+
+
+def read_version():
+    mk = os.path.join(PKG, "Makefile")
+    if not os.path.exists(mk):
+        return "1.0.1-r1"
+    txt = open(mk, "r", encoding="utf-8").read()
+    v = re.search(r"PKG_VERSION:=\s*(\S+)", txt)
+    r = re.search(r"PKG_RELEASE:=\s*(\S+)", txt)
+    if v and r:
+        return "%s-r%s" % (v.group(1), r.group(1))
+    return "1.0.1-r1"
+
+
+def copytree(src, dst, skip_names=()):
+    if not os.path.isdir(src):
+        return
+    for base, dirs, files in os.walk(src):
+        dirs.sort()
+        rel = os.path.relpath(base, src)
+        target = dst if rel == "." else os.path.join(dst, rel)
+        os.makedirs(target, exist_ok=True)
+        for fn in sorted(files):
+            if fn in skip_names or ".bak" in fn:
+                continue
+            shutil.copy2(os.path.join(base, fn), os.path.join(target, fn))
+
+
+def build_tree(stage, version):
+    copytree(os.path.join(PKG, "files"), stage)
+    copytree(os.path.join(LUCI, "root"), stage)
+    copytree(os.path.join(LUCI, "htdocs", "luci-static"), os.path.join(stage, "www", "luci-static"))
+
+    b = os.path.join(stage, "usr", "bin")
+    main = os.path.join(b, "netsanitizerd")
+    if os.path.exists(main):
+        if not os.path.exists(os.path.join(b, "netsanitizerd-full.a")):
+            shutil.copy2(main, os.path.join(b, "netsanitizerd-full.a"))
+        shutil.copy2(main, os.path.join(b, "netsanitizerd-full.b"))
+
+    keep = os.path.join(stage, "lib", "upgrade", "keep.d")
+    os.makedirs(keep, exist_ok=True)
+    with open(os.path.join(keep, "netsanitizer"), "w", newline="\n") as f:
+        f.write("/etc/netsanitizer/\n")
+
+    for d in ("certs", "cache", "rules.d", "snapshots", "yara/core", "yara/user"):
+        os.makedirs(os.path.join(stage, "etc", "netsanitizer", d), exist_ok=True)
+
+    # 前端缓存版本戳
+    stamp = version.split("-")[0].replace(".", "") + "-" + time.strftime("%Y%m%d")
+    menu = os.path.join(stage, "usr", "share", "luci", "menu.d", "luci-app-netsanitizer.json")
+    if os.path.exists(menu):
+        txt = open(menu, "r", encoding="utf-8").read()
+        txt = re.sub(r'"version":\s*"[^"]*"', '"version": "%s"' % stamp, txt)
+        open(menu, "w", encoding="utf-8", newline="\n").write(txt)
+
+
+def add_tree(tf, root):
+    for base, dirs, files in os.walk(root):
+        dirs.sort()
+        rel = os.path.relpath(base, root)
+        arc = "./" if rel == "." else "./" + rel.replace(os.sep, "/") + "/"
+        ti = tarfile.TarInfo(arc)
+        ti.type = tarfile.DIRTYPE
+        ti.mode = 0o755
+        ti.uid = ti.gid = 0
+        ti.uname = ti.gname = "root"
+        ti.mtime = 1700000000
+        tf.addfile(ti)
+        for fn in sorted(files):
+            fp = os.path.join(base, fn)
+            arcname = arc + fn
+            if os.path.islink(fp):
+                ti = tarfile.TarInfo(arcname)
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = os.readlink(fp)
+                ti.mode = 0o777
+                ti.uid = ti.gid = 0
+                ti.uname = ti.gname = "root"
+                ti.mtime = 1700000000
+                tf.addfile(ti)
+                continue
+            path = fp.replace("\\", "/")
+            exec_bit = any(h in path for h in EXEC_PATH_HINTS)
+            ti = tarfile.TarInfo(arcname)
+            ti.size = os.path.getsize(fp)
+            ti.mode = 0o755 if exec_bit else 0o644
+            ti.uid = ti.gid = 0
+            ti.uname = ti.gname = "root"
+            ti.mtime = 1700000000
+            with open(fp, "rb") as f:
+                tf.addfile(ti, f)
+
+    for arcname, target in sorted(SYMLINKS.items()):
+        ti = tarfile.TarInfo(arcname)
+        ti.type = tarfile.SYMTYPE
+        ti.linkname = target
+        ti.mode = 0o777
+        ti.uid = ti.gid = 0
+        ti.uname = ti.gname = "root"
+        ti.mtime = 1700000000
+        tf.addfile(ti)
+
+
+def make_ipk(stage, version, arch, outdir):
+    os.makedirs(outdir, exist_ok=True)
+    name = "netsanitizer_%s_%s.ipk" % (version, arch)
+    outpath = os.path.join(outdir, name)
+
+    size_kb = sum(os.path.getsize(os.path.join(dp, f))
+                  for dp, _, fs in os.walk(stage) for f in fs
+                  if os.path.isfile(os.path.join(dp, f)) and not os.path.islink(os.path.join(dp, f))) // 1024
+
+    cbuf = io.BytesIO()
+    with tarfile.open(fileobj=cbuf, mode="w:gz") as ct:
+        def addstr(n, data, mode=0o644):
+            d = data.encode()
+            ti = tarfile.TarInfo(n)
+            ti.size = len(d)
+            ti.mode = mode
+            ti.uid = ti.gid = 0
+            ti.uname = ti.gname = "root"
+            ti.mtime = 1700000000
+            ct.addfile(ti, io.BytesIO(d))
+
+        control = (
+            "Package: netsanitizer\n"
+            "Version: %s\n"
+            "Depends: %s\n"
+            "Source: https://github.com/lff2009/NetSanitizer\n"
+            "SourceName: netsanitizer\n"
+            "License: MIT\n"
+            "Section: net\n"
+            "SourceDateEpoch: %d\n"
+            "Architecture: %s\n"
+            "Installed-Size: %d\n"
+            "Description: NetSanitizer - OpenWrt router-level ad and threat sanitizer with\n"
+            " DNS cleaning, TLS edge filtering, DOM sanitizing, semantic JSON filtering,\n"
+            " DFI flow scoring, IPS/YARA sidecars and LuCI management.\n"
+        ) % (version, DEPENDS, int(time.time()), arch, size_kb)
+        addstr("control", control)
+        addstr("conffiles", CONFFILES)
+        addstr("postinst", POSTINST % {"ver": version,
+                                       "commit": "release-" + version,
+                                       "buildtime": time.strftime("%Y-%m-%d %H:%M:%S")}, 0o755)
+        addstr("postrm", POSTRM, 0o755)
+
+    dbuf = io.BytesIO()
+    with tarfile.open(fileobj=dbuf, mode="w:gz") as dt:
+        add_tree(dt, stage)
+
+    with tarfile.open(outpath, "w:gz") as outer:
+        for n, data in (("./debian-binary", b"2.0\n"),
+                        ("./control.tar.gz", cbuf.getvalue()),
+                        ("./data.tar.gz", dbuf.getvalue())):
+            ti = tarfile.TarInfo(n)
+            ti.size = len(data)
+            ti.mode = 0o644
+            ti.mtime = 1700000000
+            outer.addfile(ti, io.BytesIO(data))
+
+    h = hashlib.sha256(open(outpath, "rb").read()).hexdigest()
+    with open(outpath + ".sha256", "w", newline="\n") as f:
+        f.write("%s  %s\n" % (h, name))
+    print("ipk: %s  %.2f MB" % (outpath, os.path.getsize(outpath) / 1024 / 1024))
+    print("sha256: %s" % h)
+    return outpath
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--arch", default="x86_64")
+    ap.add_argument("--version", default=None)
+    ap.add_argument("--out", default=os.path.join(ROOT, "dist"))
+    args = ap.parse_args()
+    version = args.version or read_version()
+    stage = tempfile.mkdtemp(prefix="nsz-ipk-")
+    try:
+        build_tree(stage, version)
+        make_ipk(stage, version, args.arch, args.out)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

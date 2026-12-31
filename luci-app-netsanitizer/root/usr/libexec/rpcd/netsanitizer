@@ -1,0 +1,2143 @@
+#!/bin/sh
+. /usr/share/libubox/jshn.sh
+
+CA_DIR=/etc/netsanitizer/certs
+BAK_DIR=/etc/netsanitizer/backup
+LOG_FILE=/var/log/netsanitizer.log
+SEM_FILE=/etc/netsanitizer/semantic.rules.json
+YARA_USER_DIR=/etc/netsanitizer/yara/user
+YARA_CORE_DIR=/etc/netsanitizer/yara/core
+YARA_BAK_DIR=/etc/netsanitizer/yara/user/.bak
+YARA_TRASH_DIR=/etc/netsanitizer/yara/user/.trash
+RELOAD_ERROR=""
+RELOAD_COUNT=""
+RELOAD_RESULT=/tmp/netsanitizer-reload.res
+
+policy_store_path() {
+	STORE=$(uci -q get netsanitizer.main.policy_store 2>/dev/null)
+	[ -z "$STORE" ] && STORE=/etc/netsanitizer/policy-candidates.json
+	echo "$STORE"
+}
+
+# 晋级规则的安全阀：只对 promoted 生效，至少 20 次放行且放行数超过命中数 5 倍才回滚。
+# 阈值刻意偏高，避免把晋级前累计的 allow 误判成晋级后误杀。
+# 5 分钟节流，避免每次 status 轮询都扫 JSON。
+policy_auto_rollback() {
+	STORE=$(policy_store_path)
+	[ -f "$STORE" ] || return 0
+	STAMP=/tmp/netsan-policy-watch.stamp
+	now=$(date +%s)
+	last=0
+	[ -f "$STAMP" ] && last=$(cat "$STAMP" 2>/dev/null)
+	case "$last" in ''|*[!0-9]*) last=0 ;; esac
+	[ $((now-last)) -lt 300 ] && return 0
+	echo "$now" > "$STAMP"
+	command -v jsonfilter >/dev/null 2>&1 || return 0
+	[ -x /usr/bin/netsanitizer-policy ] || return 0
+	keys=$(jsonfilter -i "$STORE" -e '@.entries[@.state="promoted"].key' 2>/dev/null)
+	[ -z "$keys" ] && return 0
+	for key in $keys; do
+		allows=$(jsonfilter -i "$STORE" -e "@.entries[@.key=\"$key\"].allows" 2>/dev/null)
+		hits=$(jsonfilter -i "$STORE" -e "@.entries[@.key=\"$key\"].hits" 2>/dev/null)
+		case "$allows" in ''|*[!0-9]*) allows=0 ;; esac
+		case "$hits" in ''|*[!0-9]*) hits=0 ;; esac
+		if [ "$allows" -ge 20 ] && [ "$allows" -gt $((hits*5)) ]; then
+			if /usr/bin/netsanitizer-policy -store "$STORE" reject "$key" >>/var/log/netsan-policy-watch.log 2>&1; then
+				echo "$(date '+%Y-%m-%d %H:%M:%S') auto-rollback key=$key allows=$allows hits=$hits" >>/var/log/netsan-policy-watch.log
+			fi
+		fi
+	done
+}
+
+
+# 主程序二进制探测：不同架构/单双实例打包时文件名可能是 netsanitizerd、netsanitizerd-full、
+# netsanitizerd-full.a/b，写死 netsanitizerd-full 会让快照重建、语义校验和规则热载整体失效。
+NSZ_BIN=/usr/bin/netsanitizerd-full
+[ -x "$NSZ_BIN" ] || NSZ_BIN=/usr/bin/netsanitizerd-full.a
+[ -x "$NSZ_BIN" ] || NSZ_BIN=/usr/bin/netsanitizerd
+
+# 同步执行：重建快照后逐个实例 SIGHUP，等每个实例写完成标记再下一个。
+# 由 reloadworker 后台进程调用，避免超过 ubus 30 秒调用上限。
+do_reload() {
+	RELOAD_ERROR=""
+	out=$("$NSZ_BIN" -build-snapshot -config /etc/config/netsanitizer 2>>"$LOG_FILE")
+	rc=$?
+	if [ $rc -ne 0 ]; then
+		RELOAD_ERROR="snapshot build failed"
+		return 1
+	fi
+	RELOAD_COUNT=$(echo "$out" | sed -n 's/.*"rules":\([0-9][0-9]*\).*/\1/p')
+	[ -z "$RELOAD_COUNT" ] && RELOAD_COUNT=0
+	# 严格串行：一个实例完成加载并释放旧规则后，再发下一个，避免 4 份新旧规则同时驻留 OOM
+	# 注意：不能用 ps w 读参数，busybox ps w 会按宽度截断命令行（只剩到 -reuseport），
+	# 导致 -status 解析不到 -> continue -> 整个循环空转返回成功，规则实际从未热载。
+	# 一律优先读 /proc/<pid>/cmdline，只有 /proc 不可读时才退回 ps。
+	done_n=0
+	for p in $(pidof netsanitizerd-full.a 2>/dev/null) $(pidof netsanitizerd-full 2>/dev/null) $(pidof netsanitizerd 2>/dev/null); do
+		line=""
+		[ -r "/proc/$p/cmdline" ] && line=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)
+		[ -z "$line" ] && line=$(ps w | awk -v pid="$p" '$1 == pid {print; exit}')
+		port=$(echo "$line" | sed -n 's/.*-status \/tmp\/netsanitizer-\([0-9][0-9]*\)\.status.*/\1/p')
+		[ -z "$port" ] && continue
+		marker="/tmp/netsanitizer-reload-$port.done"
+		rm -f "$marker"
+		kill -HUP "$p" 2>/dev/null || continue
+		i=0
+		while [ ! -f "$marker" ] && [ "$i" -lt 30 ]; do
+			sleep 1
+			i=$((i + 1))
+		done
+		if [ ! -f "$marker" ]; then
+			RELOAD_ERROR="instance $port reload timeout"
+			return 1
+		fi
+		if grep -q '^err' "$marker" 2>/dev/null; then
+			RELOAD_ERROR="instance $port reload failed"
+			return 1
+		fi
+		done_n=$((done_n + 1))
+	done
+	# 一个实例都没匹配到就是异常：宁可报错也不假装成功
+	if [ "$done_n" -eq 0 ]; then
+		RELOAD_ERROR="no netsanitizerd instance matched"
+		return 1
+	fi
+	return 0
+}
+
+# 启动后台重载；先抢锁再起 worker，worker 退出时负责删锁。
+start_reload() {
+	if [ -d /tmp/netsanitizer-reload.lock ]; then
+		# 超过 2 分钟的锁视为上次 worker 异常退出，允许接管
+		age=$(( $(date +%s) - $(date -r /tmp/netsanitizer-reload.lock +%s 2>/dev/null || echo 0) ))
+		[ "$age" -gt 120 ] && rmdir /tmp/netsanitizer-reload.lock 2>/dev/null
+	fi
+	mkdir /tmp/netsanitizer-reload.lock 2>/dev/null || return 1
+	rm -f "$RELOAD_RESULT"
+	( setsid /usr/libexec/rpcd/netsanitizer reloadworker >"$RELOAD_RESULT" 2>/dev/null & )
+	return 0
+}
+
+# 校验并热加载第二引擎自定义规则，只发 SIGUSR1，不重建 300MB 规则快照。
+write_semantic() {
+	tmp="/tmp/netsanitizer-semantic-$$.json"
+	printf '%s' "$1" > "$tmp"
+	if ! "$NSZ_BIN" -validate-semantic "$tmp" >>"$LOG_FILE" 2>&1; then
+		rm -f "$tmp"
+		return 2
+	fi
+	mkdir -p /etc/netsanitizer
+	mv -f "$tmp" "$SEM_FILE"
+	chmod 644 "$SEM_FILE" 2>/dev/null
+	# 统一走 pidof，避免 busybox `ps w` 截断命令行导致漏发信号（与 do_reload 同源）
+	for p in $(pidof netsanitizerd-full.a netsanitizerd-full.b netsanitizerd-full netsanitizerd 2>/dev/null); do
+		kill -USR1 "$p" 2>/dev/null
+	done
+	return 0
+}
+
+status_file() {
+	local active
+	active=$(cat /tmp/netsanitizer-edge-active 2>/dev/null)
+	case "$active" in
+		rust)
+			if [ -f /tmp/netsanitizer-28080.status ]; then
+				# 状态每 2 秒刷新：只有新鲜时才用这份（多进程时它是实例 0 写的
+				# 聚合文件）。实例 0 死掉时聚合文件会冻结，此时必须退回各实例
+				# 自己的文件，否则页面计数只涨不跌、看起来"还活着"。
+				_now=$(date +%s)
+				_mt=$(date -r /tmp/netsanitizer-28080.status +%s 2>/dev/null)
+				if [ -n "$_mt" ] && [ $((_now - _mt)) -le 15 ]; then
+					echo /tmp/netsanitizer-28080.status; return
+				fi
+			fi
+			# 多实例时每实例还会写 `<status>.<i>.lat`（延迟明细），这里必须排除
+			# 掉它们，否则会拿延迟明细当状态文档返回，页面所有计数变成 0。
+			_newest=$(ls -t /tmp/netsanitizer-28080.status* 2>/dev/null | grep -v '\.lat$' | head -1)
+			[ -n "$_newest" ] && { echo "$_newest"; return; }
+			;;
+		go)
+			if [ -f /tmp/netsanitizer-18080.status ]; then
+				# 与 Rust 分支同一口径：服务被停掉时 Go 进程退出前可能再写一次
+				# 状态文件，停稳后这份文件不再刷新。不校验新鲜度就会一直返回
+				# 冻结的旧状态，页面显示「运行中」、计数不动，看起来像关不掉。
+				_now=$(date +%s)
+				_mt=$(date -r /tmp/netsanitizer-18080.status +%s 2>/dev/null)
+				if [ -n "$_mt" ] && [ $((_now - _mt)) -le 15 ]; then
+					echo /tmp/netsanitizer-18080.status; return
+				fi
+			fi
+			;;
+	esac
+	# 兜底：优先较新的状态文件，避免 ls 字典序把 18080 排在 28080 前。
+	# 只认 15 秒内刷新过的文件；停服后残留的旧状态一律不返回，否则页面
+	# 会把冻结的旧计数当成「仍在运行」。
+	_now=$(date +%s)
+	for _f in $(ls -t /tmp/netsanitizer-*.status 2>/dev/null | grep -v '\.lat$'); do
+		_mt=$(date -r "$_f" +%s 2>/dev/null)
+		if [ -n "$_mt" ] && [ $((_now - _mt)) -le 15 ]; then
+			echo "$_f"; return
+		fi
+	done
+}
+
+b64file() {
+	# 路由器上没有 busybox base64，改用 openssl；-A 输出单行
+	openssl base64 -A -in "$1" 2>/dev/null
+}
+
+# 只允许备份目录内的合法文件名，杜绝 ../ 穿越
+safe_name() {
+	case "$1" in
+		''|*/*|*..*) return 1 ;;
+	esac
+	case "$1" in
+		netsanitizer-ca-*.tar.gz|netsanitizer-ca-*.crt|ca-*.crt|ca-*.key|*.pem) return 0 ;;
+	esac
+	return 1
+}
+
+# YARA 用户规则文件名：禁止目录分隔和特殊字符，只允许 .yar/.yara。
+yara_safe_name() {
+	case "$1" in
+		''|*/*|*\\*|*..*|.*) return 1 ;;
+	esac
+	case "$1" in
+		*[!A-Za-z0-9._-]*) return 1 ;;
+	esac
+	case "$1" in
+		*.yar|*.yara) return 0 ;;
+	esac
+	return 1
+}
+
+yara_rule_path() {
+	scope=$1
+	name=$2
+	case "$scope" in
+		core) echo "$YARA_CORE_DIR/$name" ;;
+		*) echo "$YARA_USER_DIR/$name" ;;
+	esac
+}
+
+yara_compile() {
+	[ -x /usr/bin/netsanitizer-yara ] || { echo '{"ok":false,"error":"netsanitizer-yara missing"}'; return 1; }
+	/usr/bin/netsanitizer-yara --check-file "$1" 2>/dev/null
+}
+
+yara_test_rule() {
+	[ -x /usr/bin/netsanitizer-yara ] || { echo '{"ok":false,"error":"netsanitizer-yara missing"}'; return 1; }
+	/usr/bin/netsanitizer-yara --test-file "$1" --sample "$2" 2>/dev/null
+}
+
+# 校验 CA 证书与私钥：可解析、未过期、CA:TRUE、公钥一致
+ca_pair_check() {
+	_crt=$1
+	_key=$2
+	[ -s "$_crt" ] && [ -s "$_key" ] || return 1
+	openssl x509 -in "$_crt" -noout 2>/dev/null || return 1
+	openssl pkey -in "$_key" -noout 2>/dev/null || return 1
+	openssl x509 -in "$_crt" -noout -checkend 0 >/dev/null 2>&1 || return 1
+	openssl x509 -in "$_crt" -noout -text 2>/dev/null | grep -q 'CA:TRUE' || return 1
+	openssl verify -CAfile "$_crt" "$_crt" >/dev/null 2>&1 || return 1
+	_pub_crt=$(openssl x509 -in "$_crt" -pubkey -noout 2>/dev/null | openssl sha256 2>/dev/null)
+	_pub_key=$(openssl pkey -in "$_key" -pubout 2>/dev/null | openssl sha256 2>/dev/null)
+	[ -n "$_pub_crt" ] && [ "$_pub_crt" = "$_pub_key" ] || return 1
+	return 0
+}
+
+# 取 X.509 SHA-256 指纹，统一为无分隔小写十六进制
+cert_fp() {
+	openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null \
+		| sed 's/^.*=//' | tr -d ':' | tr 'A-F' 'a-f'
+}
+
+restore_fail() {
+	json_init
+	json_add_boolean ok 0
+	json_add_string error "$1"
+	json_dump
+	exit 0
+}
+
+# jsdelivr 多个镜像等效，国内 cdn.jsdelivr.net 常被 TLS 重置（curl 35 / http 000）。
+# 按 testingcf -> gcore -> fastly 顺序给出等价地址，供下载时逐个回退（实测本机 testingcf 吞吐最好）。
+dl_urls() {
+	case "$1" in
+		*://*jsdelivr.net/*)
+			printf '%s\n' \
+				"$(printf '%s' "$1" | sed 's#://[^/]*/#://testingcf.jsdelivr.net/#')" \
+				"$(printf '%s' "$1" | sed 's#://[^/]*/#://gcore.jsdelivr.net/#')" \
+				"$(printf '%s' "$1" | sed 's#://[^/]*/#://fastly.jsdelivr.net/#')"
+			;;
+		*) printf '%s\n' "$1" ;;
+	esac
+}
+
+# ---- 订阅下载选路：直连 vs 本机上游代理 -------------------------------------
+# netsanitizer.main.sub_path      auto|direct|proxy（默认 auto）
+# netsanitizer.main.upstream_proxy 形如 http://127.0.0.1:58760
+# auto 时对直连和代理各拉 128KB 测吞吐，取快的那条；整轮更新只探测一次。
+DL_MODE=""
+DL_PROXY=""
+
+_dl_speed() {
+	# $1: 代理（空=直连） $2: 探测 URL
+	if [ -n "$1" ]; then
+		curl -sS -m 8 -r 0-131071 -x "$1" -o /dev/null -w '%{speed_download}' "$2" 2>/dev/null
+	else
+		curl -sS -m 8 -r 0-131071 -o /dev/null -w '%{speed_download}' "$2" 2>/dev/null
+	fi
+}
+
+dl_pick_mode() {
+	[ -n "$DL_MODE" ] && return 0
+	DL_MODE=direct
+	DL_PROXY=""
+	case "$(uci -q get netsanitizer.main.sub_path)" in
+		direct) return 0 ;;
+		proxy)
+			_p=$(uci -q get netsanitizer.main.upstream_proxy)
+			[ -n "$_p" ] && { DL_MODE=proxy; DL_PROXY="$_p"; }
+			return 0
+			;;
+	esac
+	_p=$(uci -q get netsanitizer.main.upstream_proxy)
+	[ -z "$_p" ] && return 0
+	_sd=$(_dl_speed "" "$1"); _sd=${_sd%%.*}
+	_sp=$(_dl_speed "$_p" "$1"); _sp=${_sp%%.*}
+	case "$_sd" in ''|*[!0-9]*) _sd=0 ;; esac
+	case "$_sp" in ''|*[!0-9]*) _sp=0 ;; esac
+	if [ "$_sp" -gt "$_sd" ]; then
+		DL_MODE=proxy
+		DL_PROXY="$_p"
+	fi
+	logger -t netsanitizer-sub "path probe direct=${_sd}B/s proxy=${_sp}B/s -> $DL_MODE" 2>/dev/null
+}
+
+_dl_curl() {
+	# $1=输出文件 $2=URL $3=附加参数（可空，含 -C - 断点续传）
+	# 慢链路（本机到 adtidy 常只有 50KB/s，一个源十几 MB）：总超时放宽到 600s，
+	# 但 30s 内速度低于 2KB/s 视为卡死提前放弃，交给下一轮续传。
+	if [ "$DL_MODE" = "proxy" ] && [ -n "$DL_PROXY" ]; then
+		curl -sS -L -m 600 --speed-limit 2048 --speed-time 30 -x "$DL_PROXY" $3 -o "$1" -w '%{http_code}' "$2" 2>/dev/null
+	else
+		curl -sS -L -m 600 --speed-limit 2048 --speed-time 30 $3 -o "$1" -w '%{http_code}' "$2" 2>/dev/null
+	fi
+}
+
+_dl_head_len() {
+	if [ "$DL_MODE" = "proxy" ] && [ -n "$DL_PROXY" ]; then
+		curl -sSIL -m 30 -x "$DL_PROXY" "$1" 2>/dev/null | tr -d '\r' | \
+			awk 'tolower($1)=="content-length:"{v=$2} END{print v+0}'
+	else
+		curl -sSIL -m 30 "$1" 2>/dev/null | tr -d '\r' | \
+			awk 'tolower($1)=="content-length:"{v=$2} END{print v+0}'
+	fi
+}
+
+# 下载一个 URL 到 $2，依次尝试各镜像；先按上游 CA 校验，失败再退回 -k。
+# 判定成功的条件：curl 退出码 0 + HTTP 2xx + 体积 >= 4KB + 与 Content-Length 一致。
+# adtidy 的 Qrator CDN 在本网络会中途断流（curl 56 / 半截 200），必须靠长度校验挡掉，
+# 否则会把残缺规则写进生产，表现为规则数骤降、拦截忽然变弱。
+dl_fetch() {
+	local _u _http="" _rc=0 _part="$2.part" _want=0 _got=0 _last=0 _stall=0 _try=0 _cr="" _crc=0 _certfail=0
+	dl_pick_mode "$1"
+	rm -f "$_part"
+	for _u in $(dl_urls "$1"); do
+		_want=$(_dl_head_len "$_u")
+		case "$_want" in ''|*[!0-9]*) _want=0 ;; esac
+		_try=0
+		_stall=0
+		while [ "$_try" -lt 5 ]; do
+			_cr=""
+			[ "$_try" -gt 0 ] && [ -s "$_part" ] && _cr="-C -"
+			if [ -f /etc/netsanitizer/upstream-ca.pem ] && ! grep -qx "$_u" /tmp/.dl_insecure 2>/dev/null; then
+				_http=$(_dl_curl "$_part" "$_u" "--cacert /etc/netsanitizer/upstream-ca.pem $_cr")
+			else
+				_http=$(_dl_curl "$_part" "$_u" "$_cr")
+			fi
+			_crc=$?
+			_rc=$_crc
+			case "$_http" in 2*) ;; *) _rc=1 ;; esac
+			if [ "$_rc" != 0 ]; then
+				# 只有证书类错误（51/58/59/60/77）才认为本机存在 TLS 中间人；
+				# 断流/超时属于链路问题，继续走 CA 校验分支，不要永久降级成 -k。
+				case "$_crc" in 51|58|59|60|77) _certfail=1 ;; *) _certfail=0 ;; esac
+				[ "$_certfail" = "1" ] && echo "$_u" >> /tmp/.dl_insecure
+				if [ "$_certfail" = "1" ] || grep -qx "$_u" /tmp/.dl_insecure 2>/dev/null; then
+					_http=$(_dl_curl "$_part" "$_u" "-k $_cr")
+					_rc=$?
+					case "$_http" in 2*) ;; *) _rc=1 ;; esac
+				fi
+			fi
+			_got=$(wc -c < "$_part" 2>/dev/null || echo 0)
+			if [ "$_rc" = 0 ] && [ "$_got" -gt 4096 ] && { [ "$_want" -le 0 ] || [ "$_got" -eq "$_want" ]; }; then
+				if mv -f "$_part" "$2" 2>/dev/null && [ -s "$2" ]; then
+					DL_USED_URL="$_u"
+					return 0
+				fi
+				_rc=1
+			fi
+			# 续传没有进展就从头再来，避免卡在半截
+			if [ "$_got" -le "$_last" ]; then
+				_stall=$((_stall + 1))
+			else
+				_stall=0
+			fi
+			_last=$_got
+			if [ "$_stall" -ge 2 ]; then
+				rm -f "$_part"
+				_stall=0
+				_last=0
+			fi
+			_http="trunc"
+			_try=$((_try + 1))
+			sleep 2
+		done
+		[ "$_http" = "trunc" ] && _http="trunc $_got/${_want:-?}"
+	done
+	DL_HTTP="$_http"
+	unset DL_USED_URL
+	return 1
+}
+
+# 下载 / 复制一个规则源并转成域名规则，结果以 JSON 输出到 stdout
+run_source() {
+	local name="$1" kind url path raw dest http lines _old _new _hw
+	raw="/tmp/netsanitizer-sub-$name.raw"
+	# dns_only=1 的源（spyware/追踪类，动辄几十万条域名）只落到 dns-only 目录：
+	# 它们仅在 DNS 前置阻断里生效，不进 HTTP 规则集，也就不占 Go 域名表和
+	# Rust 规则集的内存。源本身的解析/校验口径完全不变。
+	if [ "$(uci -q get "netsanitizer.$name.dns_only")" = "1" ]; then
+		dest="/etc/netsanitizer/dns-only/60-$name.txt"
+		mkdir -p /etc/netsanitizer/dns-only
+		# 同名的旧 HTTP 规则文件必须删掉，否则内存优化不生效。
+		rm -f "/etc/netsanitizer/rules.d/60-$name.txt"
+	else
+		dest="/etc/netsanitizer/rules.d/60-$name.txt"
+		mkdir -p /etc/netsanitizer/rules.d
+	fi
+	rm -f "$raw"
+
+	json_init
+	kind=$(uci -q get "netsanitizer.$name.kind")
+	[ -z "$kind" ] && kind=$(uci -q get "netsanitizer.$name.type")
+	[ -z "$kind" ] && kind=remote
+
+	if [ "$kind" = "local" ]; then
+		path=$(uci -q get "netsanitizer.$name.path")
+		if [ -z "$path" ] || [ ! -f "$path" ]; then
+			json_add_boolean ok 0
+			json_add_string error "local file not found"
+			json_dump
+			return 0
+		fi
+		cp -f "$path" "$raw"
+	else
+		url=$(uci -q get "netsanitizer.$name.url")
+		if [ -z "$url" ]; then
+			json_add_boolean ok 0
+			json_add_string error "no url"
+			json_dump
+			return 0
+		fi
+		# 本机所在网络存在 TLS 中间人：先用上游 CA 校验，失败再退回 -k；
+		# jsdelivr 系自动切换镜像，规避 cdn 节点 TLS 重置。
+		if ! dl_fetch "$url" "$raw"; then
+			json_add_boolean ok 0
+			json_add_string error "http ${DL_HTTP:-000}"
+			json_dump
+			return 0
+		fi
+	fi
+
+	# 上游偶发返回占位页/半截内容（Qrator 会突然回一个 200 的小 HTML）。
+	# 口径：与历史最大体积（high-water）比，缩水超过一半就拒收；
+	# 同时保留“不足旧文件 40% 拒收”的双保险。
+	HW="/var/lib/netsanitizer-sub-hw-$name"
+	_new=$(stat -c %s "$raw" 2>/dev/null)
+	case "$_new" in ''|*[!0-9]*) _new=0 ;; esac
+	if [ "$_new" -lt 4096 ]; then
+		rm -f "$raw"
+		json_add_boolean ok 0
+		json_add_string error "empty download ${_new}B"
+		json_dump
+		return 0
+	fi
+	_hw=$(cat "$HW" 2>/dev/null || echo 0)
+	case "$_hw" in ''|*[!0-9]*) _hw=0 ;; esac
+	# 合法改版判定：上游整体重构（如 AdGuard 把追踪/间谍列表重新打包）会大幅缩水，
+	# 但下载本身是完整的（dl_fetch 已按 Content-Length 校验，截断直接失败）。
+	# 判据是 AdGuard 过滤头（! Title: + ! Version:）且没有 HTML 占位页特征，
+	# 满足则视为合法改版：放过缩水守卫，并把 high-water 基线降到新体积，
+	# 否则一次改版会让该源永久"更新失败"（现场：spyware 18.6M → 5.6M 被拒收）。
+	_legit_shrink=0
+	if head -c 8192 "$raw" 2>/dev/null | head -n 12 | grep -qi '^! Title:'; then
+		if grep -q '^! Version:' "$raw" 2>/dev/null; then
+			head -c 2048 "$raw" 2>/dev/null | grep -qi '<html\|<head\|<body' || _legit_shrink=1
+		fi
+	fi
+	if [ "$_hw" -gt 65536 ] && [ "$_new" -lt $((_hw / 2)) ] && [ "$_legit_shrink" != "1" ]; then
+		rm -f "$raw"
+		json_add_boolean ok 0
+		json_add_string error "too small $((_new / 1024))K vs hw $((_hw / 1024))K"
+		json_dump
+		return 0
+	fi
+	if [ -f "$dest" ]; then
+		_old=$(stat -c %s "$dest" 2>/dev/null)
+		case "$_old" in ''|*[!0-9]*) _old=0 ;; esac
+		if [ "$_old" -gt 65536 ] && [ "$_new" -lt $((_old * 40 / 100)) ] && [ "$_legit_shrink" != "1" ]; then
+			rm -f "$raw"
+			json_add_boolean ok 0
+			json_add_string error "shrunk $((_new / 1024))K vs keep $((_old / 1024))K"
+			json_dump
+			return 0
+		fi
+	fi
+
+	# 规则原样保留：ABP / uBO / AdGuard 的修饰符、路径、元素隐藏都交给 Go 引擎解析，
+	# 这里只做去空行、去注释、去 CR，避免在 shell 里二次转换丢语义。
+	#
+	# 防回写：用户在 60-<name>.txt 里手动用 "!" 注释掉的规则，下一轮订阅更新
+	# 不能被上游原文重新激活（历史问题：@@||sax.sina.com.cn^ 被注释后又被写回）。
+	# 做法：先从旧文件提取“被注释的规则正文”，更新时若上游仍包含同一行，
+	# 就写成注释行而不是生效行。只认 @@ / || / 路径 / 元素隐藏这几类规则形态，
+	# 不会把普通说明性注释带进新文件。
+	_sup="/tmp/netsanitizer-sub-$name.supp"
+	: > "$_sup"
+	if [ -f "$dest" ]; then
+		awk '/^![ \t]*@@/ || /^![ \t]*\|\|/ || /^![ \t]*\// || /^![ \t]*##/ || /^![ \t]*#@#/ { sub(/^![ \t]*/, ""); print }' "$dest" > "$_sup" 2>/dev/null
+	fi
+	# 注意：这里必须用 FILENAME==ARGV[1] 判断"第一份文件"，不能用 NR==FNR。
+	# 当 _sup 为空文件（绝大多数情况：用户没注释过任何规则）时，读第二份文件
+	# 的第一行 NR 与 FNR 同时为 1，NR==FNR 恒成立，导致 raw 每一行都被当成
+	# "被注释规则"跳过，输出 0 行，最终报 "refuse empty result 0B/0lines"，
+	# 表现就是所有订阅源更新全部失败、规则停在旧版本。
+	awk '
+		FILENAME == ARGV[1] { if ($0 != "") sup[$0] = 1; next }
+		{
+			sub(/\r/, "")
+			line = $0
+			sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line)
+			if (line == "") next
+			if (line ~ /^\[/) next
+			# "!" 是注释；"#" 开头只有元素隐藏（## 或 #@#）有意义
+			if (line ~ /^!/) next
+			if (line ~ /^#/) { if (line ~ /^##/ || line ~ /#@#/ || line ~ /#@?#/) print line; next }
+			# 旧文件里被用户注释掉的规则：上游若再次下发，保持注释状态。
+			if (line in sup) { print "!" line; next }
+			print line
+		}' "$_sup" "$raw" > "$dest.tmp.$$"
+	rm -f "$raw" "$_sup"
+	# 关键：先生成临时文件并校验，再原子替换。绝不能在 awk 失败/上游空文件时
+	# 用空内容覆盖生产规则（历史事故：8 个订阅源同时被清成 0 字节，规则从
+	# 25 万条掉到 84 条，B 站广告全部漏过）。
+	_newdest=$(stat -c %s "$dest.tmp.$$" 2>/dev/null)
+	case "$_newdest" in ''|*[!0-9]*) _newdest=0 ;; esac
+	_newlines=$(wc -l < "$dest.tmp.$$" 2>/dev/null | tr -d ' ')
+	case "$_newlines" in ''|*[!0-9]*) _newlines=0 ;; esac
+	if [ "$_newdest" -lt 1024 ] || [ "$_newlines" -lt 3 ]; then
+		rm -f "$dest.tmp.$$"
+		json_add_boolean ok 0
+		json_add_string error "refuse empty result ${_newdest}B/${_newlines}lines"
+		json_dump
+		return 0
+	fi
+	if ! mv -f "$dest.tmp.$$" "$dest"; then
+		rm -f "$dest.tmp.$$"
+		json_add_boolean ok 0
+		json_add_string error "replace failed"
+		json_dump
+		return 0
+	fi
+	chmod 644 "$dest" 2>/dev/null
+	# 记录历史最大体积，作为下次“内容是否被上游截断”的基线
+	if [ "$_new" -gt "$_hw" ] 2>/dev/null; then
+		echo "$_new" > "$HW" 2>/dev/null
+	elif [ "$_legit_shrink" = "1" ] && [ "$_new" -lt "$_hw" ] 2>/dev/null; then
+		# 合法改版：基线跟着下调，否则下一轮又按旧的 18M 判定"缩水"、永久失败。
+		echo "$_new" > "$HW" 2>/dev/null
+		logger -t netsanitizer-sub "accept shrink $name $((_hw / 1024))K -> $((_new / 1024))K (valid filter header)" 2>/dev/null
+	fi
+
+	# 规则文件已更新；保留旧快照，等前端触发 reload 时再原子重建并热切换
+	lines=$(wc -l < "$dest" | tr -d ' ')
+	json_add_boolean ok 1
+	json_add_string name "$name"
+	json_add_string lines "$lines"
+	json_add_string size "$(stat -c %s "$dest" 2>/dev/null)"
+	json_dump
+}
+
+# 取进程 PID：内核 comm 只有 15 字符，netsanitizer-media-tap(16) 这类名字 pidof 永远匹配不上，
+# 再补一次按 cmdline 前缀匹配，避免组件重启 / 组件状态误判成 stopped。
+proc_pid() {
+	_p=$(pidof "$1" 2>/dev/null | awk '{print $1}')
+	[ -n "$_p" ] && { echo "$_p"; return 0; }
+	pgrep -f "/usr/bin/$1([[:space:]]|\$)" 2>/dev/null | head -n 1
+}
+
+case "$1" in
+worker)
+	# 后台更新入口：结果写到 stdout，由 subupdate 重定向到 /tmp/netsanitizer-sub-<name>.res
+	# 同一订阅源只允许一个 worker，避免两路下载同时写同一份 60-<name>.txt。
+	if [ -x /usr/bin/flock ]; then
+		exec 8>"/var/lock/netsanitizer-sub-$2.lock"
+		if ! flock -n 8; then
+			json_init
+			json_add_boolean ok 0
+			json_add_string error "busy"
+			json_dump
+			exit 0
+		fi
+	fi
+	run_source "$2"
+	exit 0
+	;;
+reloadworker)
+	# 后台热重载入口：结果 JSON 写到 /tmp/netsanitizer-reload.res，前端轮询 reloadresult
+	trap 'rmdir /tmp/netsanitizer-reload.lock 2>/dev/null' EXIT
+	json_init
+	if do_reload; then
+		json_add_boolean ok 1
+		json_add_int rules "$RELOAD_COUNT"
+	else
+		json_add_boolean ok 0
+		json_add_string error "$RELOAD_ERROR"
+	fi
+	json_dump
+	exit 0
+	;;
+list)
+	cat <<'JSON'
+{
+	"status": {},
+	"content_hits": {},
+	"probe": { "url": "string", "client": "string", "referer": "string", "method": "string", "dest": "string" },
+	"bypass": { "host": "string" },
+	"setmode": { "target": "string", "value": "string" },
+	"dfi_status": {},
+	"cert": {},
+	"logs": { "lines": "integer", "filter": "string" },
+	"listread": { "target": "string" },
+	"listwrite": { "target": "string", "content": "string" },
+	"reload": {},
+	"reload_edge": {},
+	"reloadresult": {},
+	"rotate": { "confirm": "string" },
+	"backup": { "mode": "string" },
+	"backups": {},
+	"backup_get": { "name": "string" },
+	"backup_del": { "name": "string" },
+	"restore": { "name": "string", "filename": "string", "b64": "string" },
+	"subupdate": { "name": "string" },
+	"subresult": { "name": "string" },
+	"substats": {},
+	"statsdays": { "days": "integer" },
+	"subconfig": { "auto": "string", "hours": "integer", "path": "string" },
+	"components": {},
+	"component_restart": { "target": "string" },
+	"media_status": {},
+	"media_verdicts": { "limit": "integer" },
+	"guardstatus": {},
+	"ips_status": {},
+	"yara_status": {},
+	"yara_rules_list": {},
+	"yara_rule_get": { "name": "string", "scope": "string" },
+	"yara_rule_check": { "source": "string" },
+	"yara_rule_save": { "name": "string", "source": "string" },
+	"yara_rule_delete": { "name": "string" },
+	"yara_rule_toggle": { "name": "string", "enabled": "boolean" },
+	"yara_rule_test": { "source": "string", "sample": "string" },
+	"policylist": {},
+	"policyaction": { "action": "string", "key": "string" },
+	"policyrule": { "key": "string", "rule": "string" },
+	"policyreplay": { "key": "string" },
+	"policyjudge": { "key": "string" },
+	"policyai_results": {},
+	"policyai_recalc": {},
+	"health": {},
+	"rulesaudit": {},
+	"rulesaudit_refresh": {},
+	"rulespack": {},
+	"security_status": {},
+	"security_actions": {},
+	"security_action": { "action": "string", "key": "string", "note": "string" },
+	"security_unban": { "ip": "string" },
+	"learned_status": {},
+	"learned_clear": {},
+	"doc_verified_status": {},
+	"doc_verified_clear": {}
+}
+JSON
+	;;
+call)
+	method="$2"
+	INPUT=$(cat)
+	json_load "$INPUT"
+	policy_auto_rollback
+	case "$method" in
+	probe)
+		# 诊断页「URL 体检」：主程序离线判定会不会被拦、命中哪条规则；只读，不产生拦截。
+		json_get_var _pu url
+		json_get_var _pc client
+		json_get_var _pr referer
+		json_get_var _pm method
+		json_get_var _pd dest
+		[ -n "$_pm" ] || _pm=GET
+		json_init
+		if [ -z "$_pu" ]; then
+			json_add_boolean ok 0
+			json_add_string error "empty url"
+			json_dump
+			exit 0
+		fi
+		_pout=$("$NSZ_BIN" -config /etc/config/netsanitizer -probe-url "$_pu" \
+			-probe-client "$_pc" -probe-referer "$_pr" -probe-method "$_pm" -probe-dest "$_pd" 2>/dev/null)
+		if [ -z "$_pout" ]; then
+			json_add_boolean ok 0
+			json_add_string error "probe failed"
+			json_dump
+			exit 0
+		fi
+		_v=$(printf '%s' "$_pout" | jsonfilter -e '@.ok' 2>/dev/null)
+		case "$_v" in true|1) json_add_boolean ok 1 ;; *) json_add_boolean ok 0 ;; esac
+		_v=$(printf '%s' "$_pout" | jsonfilter -e '@.rule_blocked' 2>/dev/null)
+		case "$_v" in true|1) json_add_boolean rule_blocked 1 ;; *) json_add_boolean rule_blocked 0 ;; esac
+		for _k in url host client policy_action policy_reason rule rule_source effective summary error; do
+			_v=$(printf '%s' "$_pout" | jsonfilter -e "@.$_k" 2>/dev/null)
+			[ -n "$_v" ] && json_add_string "$_k" "$_v"
+		done
+		json_dump
+		;;
+	learned_status)
+		# 概览「学习直通」明细：只读，列出被学成整站直通的 host（附过期时刻）。
+		_f=/etc/netsanitizer/learned.tsv
+		_c=0
+		[ -f "$_f" ] && _c=$(wc -l < "$_f" 2>/dev/null)
+		[ -n "$_c" ] || _c=0
+		_v=/etc/netsanitizer/doc-verified.txt
+		_vc=0
+		[ -f "$_v" ] && _vc=$(wc -l < "$_v" 2>/dev/null)
+		[ -n "$_vc" ] || _vc=0
+		json_init
+		json_add_int count "$_c"
+		json_add_int doc_verified "$_vc"
+		json_add_array hosts
+		if [ -f "$_f" ]; then
+			_i=0
+			while read -r _line; do
+				[ -z "$_line" ] && continue
+				_h=$(printf '%s' "$_line" | cut -f2)
+				_e=$(printf '%s' "$_line" | cut -f1)
+				[ -z "$_h" ] && continue
+				json_add_object
+				json_add_string host "$_h"
+				json_add_int expires "$_e"
+				json_close_object
+				_i=$((_i + 1))
+				[ "$_i" -ge 150 ] && break
+			done < "$_f"
+		fi
+		json_close_array
+		json_dump
+		;;
+	learned_clear)
+		# 一键清空学习直通：先备份，再清空 learned.tsv，最后重启边缘让内存直通表同步失效。
+		_f=/etc/netsanitizer/learned.tsv
+		_n=0
+		[ -f "$_f" ] && _n=$(wc -l < "$_f" 2>/dev/null)
+		[ -n "$_n" ] || _n=0
+		mkdir -p /etc/netsanitizer/backup
+		if [ -f "$_f" ]; then
+			cp "$_f" "/etc/netsanitizer/backup/learned-$(date +%Y%m%d-%H%M%S).tsv" 2>/dev/null
+			: > "$_f"
+		fi
+		json_init
+		json_add_boolean ok 1
+		json_add_int cleared "$_n"
+		json_add_string detail "cleared; edge restart scheduled"
+		json_dump
+		( sleep 1; /etc/init.d/netsanitizer-edge restart >/dev/null 2>&1 ) &
+		;;
+	doc_verified_status)
+		# 「可解密站点」保护名单（与学习直通相反的名单）：只读。
+		_v=/etc/netsanitizer/doc-verified.txt
+		json_init
+		json_add_array hosts
+		if [ -f "$_v" ]; then
+			_i=0
+			while read -r _h; do
+				[ -z "$_h" ] && continue
+				json_add_string "" "$_h"
+				_i=$((_i + 1))
+				[ "$_i" -ge 200 ] && break
+			done < "$_v"
+		fi
+		json_close_array
+		json_dump
+		;;
+	doc_verified_clear)
+		# 清空保护名单（用于站点确实需要长直通时的人工干预）。
+		_v=/etc/netsanitizer/doc-verified.txt
+		_n=0
+		[ -f "$_v" ] && _n=$(wc -l < "$_v" 2>/dev/null)
+		[ -n "$_n" ] || _n=0
+		[ -f "$_v" ] && : > "$_v"
+		json_init
+		json_add_boolean ok 1
+		json_add_int cleared "$_n"
+		json_dump
+		( sleep 1; /etc/init.d/netsanitizer-edge restart >/dev/null 2>&1 ) &
+		;;
+	bypass)
+		# 诊断页「直通该域名」：追加到 passthrough.list 后热载生效（SIGHUP 的 reloadDomainLists）。
+		json_get_var _h host
+		_h=$(printf '%s' "$_h" | tr 'A-Z' 'a-z' | sed -e 's#^[a-z][a-z0-9+.-]*://##' -e 's#/.*$##' -e 's#^[[:space:]]*##' -e 's#[[:space:]]*$##')
+		json_init
+		case "$_h" in
+			''|*[!a-z0-9.:_-]*)
+				json_add_boolean ok 0
+				json_add_string error "invalid host"
+				json_dump
+				exit 0
+				;;
+		esac
+		_f=/etc/netsanitizer/passthrough.list
+		mkdir -p /etc/netsanitizer
+		touch "$_f" 2>/dev/null
+		if grep -qxF "$_h" "$_f" 2>/dev/null; then
+			json_add_boolean ok 1
+			json_add_string host "$_h"
+			json_add_string detail "already listed"
+			json_dump
+			exit 0
+		fi
+		printf '%s\n' "$_h" >> "$_f"
+		json_add_boolean ok 1
+		json_add_string host "$_h"
+		json_add_string detail "reload scheduled"
+		json_dump
+		( sleep 1; ubus call netsanitizer reload >/dev/null 2>&1 ) &
+		;;
+	setmode)
+		# 概览页引擎卡片一键切换：落到 uci 后重启；切 Rust 边缘前先校验二进制存在。
+		json_get_var _t target
+		json_get_var _val value
+		case "$_t" in
+			engine_mode)   case "$_val" in go|rust|shadow|dual) ;; *) _t= ;; esac ;;
+			engine_choice) case "$_val" in go|rust|both) ;; *) _t= ;; esac ;;
+			arch_mode)     case "$_val" in single|dual) ;; *) _t= ;; esac ;;
+			dfi_mode)      case "$_val" in auto|shadow|block|off) ;; *) _t= ;; esac ;;
+			*) _t= ;;
+		esac
+		json_init
+		if [ -z "$_t" ]; then
+			json_add_boolean ok 0
+			json_add_string error "unsupported target or value"
+			json_dump
+			exit 0
+		fi
+		if [ "$(uci -q get netsanitizer.main.edge_owner 2>/dev/null)" != "go" ]; then
+			case "$_t:$_val" in
+				engine_choice:rust|engine_choice:both|engine_mode:rust|engine_mode:dual)
+					if [ ! -x /usr/bin/netsanitizer-edge ]; then
+						json_add_boolean ok 0
+						json_add_string error "Rust 边缘二进制缺失，已阻止切换"
+						json_dump
+						exit 0
+					fi
+					;;
+			esac
+		fi
+		if [ "$_t" = "engine_mode" ]; then
+			# init 的 resolve_modes 只在 arch_mode/engine_choice 缺失时才看 engine_mode，
+			# 只改 engine_mode 等于什么都不做；这里同步写入派生项，保证切完真的换架构。
+			case "$_val" in
+				go)     _am=single; _ec=go ;;
+				shadow) _am=dual;   _ec=go ;;
+				rust)   _am=dual;   _ec=both ;;
+				dual)   _am=dual;   _ec=both ;;
+			esac
+			uci -q set netsanitizer.main.arch_mode="$_am"
+			uci -q set netsanitizer.main.engine_choice="$_ec"
+			# edge_owner=go 会把边缘固定给 Go；切到非 go 时必须删掉，
+			# 否则残留值会让 init 在 rust/dual 下仍走 Go 边缘，与 UI 显示不符。
+			if [ "$_val" = "go" ]; then
+				uci -q set netsanitizer.main.edge_owner=go
+			else
+				uci -q delete netsanitizer.main.edge_owner 2>/dev/null
+			fi
+		fi
+		if ! uci -q set "netsanitizer.main.$_t=$_val" || ! uci -q commit netsanitizer; then
+			json_add_boolean ok 0
+			json_add_string error "uci write failed"
+			json_dump
+			exit 0
+		fi
+		json_add_boolean ok 1
+		json_add_string target "$_t"
+		json_add_string value "$_val"
+		json_dump
+		( sleep 1; /etc/init.d/netsanitizer restart >/dev/null 2>&1 ) &
+		;;
+	policylist)
+		STORE=$(uci -q get netsanitizer.main.policy_store 2>/dev/null)
+		[ -z "$STORE" ] && STORE=/etc/netsanitizer/policy-candidates.json
+		# 优先读 18080 实时状态里的 policy_store，避免 CLI 读磁盘时最多
+		# 等一个 5 秒保存周期；状态里没有时才回退到 CLI。
+		data=""
+		if [ -f /tmp/netsanitizer-18080.status ] && command -v jsonfilter >/dev/null 2>&1; then
+			data=$(jsonfilter -i /tmp/netsanitizer-18080.status -e '@.policy_store' 2>/dev/null)
+			[ "$data" = "null" ] && data=""
+		fi
+		[ -z "$data" ] && data=$(/usr/bin/netsanitizer-policy -store "$STORE" json 2>/dev/null)
+		json_init
+		json_add_string data "$data"
+		json_dump
+		;;
+	policyaction)
+		json_get_var action action
+		json_get_var key key
+		STORE=$(uci -q get netsanitizer.main.policy_store 2>/dev/null)
+		[ -z "$STORE" ] && STORE=/etc/netsanitizer/policy-candidates.json
+		MODEL=$(uci -q get netsanitizer.main.policy_ai_model 2>/dev/null)
+		[ -z "$MODEL" ] && MODEL=/etc/netsanitizer/policy-ai.json
+		json_init
+		case "$action" in
+			promote|reject)
+				if [ -z "$key" ]; then
+					json_add_boolean ok 0
+					json_add_string error "missing key"
+					json_dump
+					exit 0
+				fi
+				if out=$(/usr/bin/netsanitizer-policy -store "$STORE" "$action" "$key" 2>&1); then
+					# 决策后把当时的模型建议固化下来，作为后续训练/复核样本。
+					[ -x /usr/bin/netsanitizer-policy-ai ] && /usr/bin/netsanitizer-policy-ai -store "$STORE" -model "$MODEL" record "$key" >/dev/null 2>&1
+					json_add_boolean ok 1
+					json_add_string message "$out"
+					# 晋级/回滚立即落到独立规则文件；有变化时异步热重载。
+					if apply_out=$(/usr/bin/netsanitizer-policy -store "$STORE" apply -out /etc/netsanitizer/rules.d/95-policy-auto.list 2>&1); then
+						json_add_string apply "$apply_out"
+						case "$apply_out" in
+							*changed=true*) ( sleep 1; ubus call netsanitizer reload >/dev/null 2>&1 ) & ;;
+						esac
+					fi
+				else
+					json_add_boolean ok 0
+					json_add_string error "$out"
+				fi
+				;;
+			export)
+				if out=$(/usr/bin/netsanitizer-policy -store "$STORE" export 2>&1); then
+					json_add_boolean ok 1
+					json_add_string message "$out"
+				else
+					json_add_boolean ok 0
+					json_add_string error "$out"
+				fi
+				;;
+			*)
+				json_add_boolean ok 0
+				json_add_string error "unknown action"
+				;;
+		esac
+		json_dump
+		;;
+		policyrule)
+			json_get_var key key
+			json_get_var rule rule
+			STORE=$(uci -q get netsanitizer.main.policy_store 2>/dev/null)
+			[ -z "$STORE" ] && STORE=/etc/netsanitizer/policy-candidates.json
+			json_init
+			if [ -z "$key" ]; then
+				json_add_boolean ok 0
+				json_add_string error "missing key"
+				json_dump
+				exit 0
+			fi
+			if out=$(/usr/bin/netsanitizer-policy -store "$STORE" setrule "$key" "$rule" 2>&1); then
+				json_add_boolean ok 1
+				json_add_string message "$out"
+				if apply_out=$(/usr/bin/netsanitizer-policy -store "$STORE" apply -out /etc/netsanitizer/rules.d/95-policy-auto.list 2>&1); then
+					json_add_string apply "$apply_out"
+					case "$apply_out" in
+						*changed=true*) ( sleep 1; ubus call netsanitizer reload >/dev/null 2>&1 ) & ;;
+					esac
+				fi
+			else
+				json_add_boolean ok 0
+				json_add_string error "$out"
+			fi
+			json_dump
+			;;
+		policyreplay)
+			json_get_var key key
+			json_init
+			if [ -z "$key" ]; then
+				json_add_boolean ok 0
+				json_add_string error "missing key"
+				json_dump
+				exit 0
+			fi
+			host=$(echo "$key" | awk -F'|' '{print $2}')
+			path=$(echo "$key" | awk -F'|' '{print $3}')
+			allow_file=/tmp/netsanitizer-dfi/allow.jsonl
+			lines=""
+			if [ -f "$allow_file" ] && [ -n "$host" ]; then
+				lines=$(tail -n 6000 "$allow_file" 2>/dev/null | grep -F "\"host\":\"$host\"" 2>/dev/null)
+				if [ -n "$path" ]; then
+					filtered=$(echo "$lines" | grep -F "\"path\":\"$path\"" 2>/dev/null)
+					[ -n "$filtered" ] && lines="$filtered"
+				fi
+				lines=$(echo "$lines" | tail -n 300)
+			fi
+			count=0
+			[ -n "$lines" ] && count=$(echo "$lines" | grep -c .)
+			lasttime=""
+			[ -n "$lines" ] && lasttime=$(echo "$lines" | tail -1 | sed -n 's/.*"time":"\([^"]*\)".*/\1/p')
+			json_add_boolean ok 1
+			json_add_string host "$host"
+			json_add_string path "$path"
+			json_add_int count "$count"
+			json_add_string last_time "$lasttime"
+			json_add_string samples "$(echo "$lines" | tail -5)"
+			json_dump
+			;;
+		policyjudge)
+			json_get_var key key
+			json_init
+			if [ -z "$key" ]; then
+				json_add_boolean ok 0
+				json_add_string error "missing key"
+				json_dump
+				exit 0
+			fi
+			STORE=$(uci -q get netsanitizer.main.policy_store 2>/dev/null)
+			[ -z "$STORE" ] && STORE=/etc/netsanitizer/policy-candidates.json
+			MODEL=$(uci -q get netsanitizer.main.policy_ai_model 2>/dev/null)
+			[ -z "$MODEL" ] && MODEL=/etc/netsanitizer/policy-ai.json
+			RESULTS=$(uci -q get netsanitizer.main.policy_ai_results 2>/dev/null)
+			[ -z "$RESULTS" ] && RESULTS=/etc/netsanitizer/policy-ai-results.json
+			if [ ! -x /usr/bin/netsanitizer-policy-ai ]; then
+				json_add_boolean ok 0
+				json_add_string error "local policy model binary missing"
+				json_dump
+				exit 0
+			fi
+			# record 与 judge 同源；record 会把精简结果写入 sidecar，供列表徽标和后续训练使用。
+			out=$(/usr/bin/netsanitizer-policy-ai -store "$STORE" -model "$MODEL" -results "$RESULTS" record "$key" 2>/tmp/netsanitizer-policy-ai.err)
+			if [ -n "$out" ]; then
+				echo "$out"
+			else
+				err=$(cat /tmp/netsanitizer-policy-ai.err 2>/dev/null)
+				json_add_boolean ok 0
+				json_add_string error "${err:-local policy model failed}"
+				json_dump
+			fi
+			;;
+		policyai_results)
+			RESULTS=$(uci -q get netsanitizer.main.policy_ai_results 2>/dev/null)
+			[ -z "$RESULTS" ] && RESULTS=/etc/netsanitizer/policy-ai-results.json
+			if [ -f "$RESULTS" ]; then
+				cat "$RESULTS" 2>/dev/null
+			else
+				printf '%s\n' '{"schema":"netsanitizer-policy-ai-v1","results":{}}'
+			fi
+			;;
+		policyai_recalc)
+			STORE=$(uci -q get netsanitizer.main.policy_store 2>/dev/null)
+			[ -z "$STORE" ] && STORE=/etc/netsanitizer/policy-candidates.json
+			MODEL=$(uci -q get netsanitizer.main.policy_ai_model 2>/dev/null)
+			[ -z "$MODEL" ] && MODEL=/etc/netsanitizer/policy-ai.json
+			RESULTS=$(uci -q get netsanitizer.main.policy_ai_results 2>/dev/null)
+			[ -z "$RESULTS" ] && RESULTS=/etc/netsanitizer/policy-ai-results.json
+			if [ ! -x /usr/bin/netsanitizer-policy-ai ]; then
+				json_init
+				json_add_boolean ok 0
+				json_add_string error "local policy model binary missing"
+				json_dump
+				exit 0
+			fi
+			out=$(/usr/bin/netsanitizer-policy-ai -store "$STORE" -model "$MODEL" -results "$RESULTS" recordall 2>/tmp/netsanitizer-policy-ai.err)
+			if [ -n "$out" ]; then
+				echo "$out"
+			else
+				err=$(cat /tmp/netsanitizer-policy-ai.err 2>/dev/null)
+				json_init
+				json_add_boolean ok 0
+				json_add_string error "${err:-local policy model failed}"
+				json_dump
+			fi
+			;;
+		rulespack)
+			meta=""
+			yara=""
+			ips=""
+			[ -f /etc/netsanitizer/snapshots/rules.meta.json ] && meta=$(cat /etc/netsanitizer/snapshots/rules.meta.json 2>/dev/null)
+			[ -f /tmp/netsanitizer-yara/status.json ] && yara=$(cat /tmp/netsanitizer-yara/status.json 2>/dev/null)
+			[ -f /tmp/netsanitizer-ips/status.json ] && ips=$(cat /tmp/netsanitizer-ips/status.json 2>/dev/null)
+			src_files=0
+			src_kb=0
+			stale_files=""
+			if [ -d /etc/netsanitizer/rules.d ]; then
+				for f in /etc/netsanitizer/rules.d/*.txt /etc/netsanitizer/rules.d/*.list; do
+					[ -f "$f" ] || continue
+					name="${f##*/}"
+					# 自动派生的 Rust host 通配正则不计入源规则指纹
+					[ "$name" = "99-hostwild-regex.txt" ] && continue
+					src_files=$((src_files + 1))
+					if [ -f /etc/netsanitizer/snapshots/rules.meta.json ] && ! grep -Fq "\"$name\"" /etc/netsanitizer/snapshots/rules.meta.json 2>/dev/null; then
+						stale_files="$stale_files$name,"
+					fi
+				done
+				src_kb=$(du -sk /etc/netsanitizer/rules.d 2>/dev/null | awk '{print $1}')
+				if [ -f /etc/netsanitizer/snapshots/rules.meta.json ]; then
+					for name in $(find /etc/netsanitizer/rules.d -maxdepth 1 -type f -newer /etc/netsanitizer/snapshots/rules.meta.json -exec basename {} \; 2>/dev/null); do
+						case ",$stale_files" in
+							*",$name,"*) ;;
+							*) stale_files="$stale_files$name," ;;
+						esac
+					done
+				fi
+				stale_files="${stale_files%,}"
+			fi
+			case "$src_kb" in ''|*[!0-9]*) src_kb=0 ;; esac
+			json_init
+			json_add_boolean ok 1
+			json_add_string meta "$meta"
+			json_add_string yara "$yara"
+			json_add_string ips "$ips"
+			json_add_int source_files "$src_files"
+			json_add_int source_kb "$src_kb"
+			json_add_string stale_files "$stale_files"
+			json_dump
+			;;
+	status)
+		f=$(status_file)
+		if [ -n "$f" ] && [ -f "$f" ]; then
+			cat "$f"
+		else
+			json_init
+			json_add_string uptime "not running"
+			json_dump
+		fi
+		;;
+	content_hits)
+		# 内容层命中（HTML 净化 / 语义块删除 / CSS 注入）只写进 Go 主程序 18080 的状态：
+		# 线上流量走 Rust 主边缘，status 只读 28080 的 Rust 状态，Go 的 recent 不会出现在
+		# 「最近拦截」里。这里单独暴露 18080 的 recent 给前端合并，只回传内容类 kind。
+		_hits='[]'
+		if [ -f /tmp/netsanitizer-18080.status ] && command -v jsonfilter >/dev/null 2>&1; then
+			_tmp=$(jsonfilter -i /tmp/netsanitizer-18080.status -e '@.recent' 2>/dev/null)
+			[ -n "$_tmp" ] && _hits="$_tmp"
+		fi
+		printf '{"hits":%s}\n' "$_hits"
+		;;
+	dfi_status)
+		# DFI 状态文件由独立侧车更新，字段可能比主进程缓存的 dfi 快照更新；
+		# 直接读取原始 JSON，保证 holdout 召回诊断字段不丢失。
+		f=/tmp/netsanitizer-dfi/status.json
+		if [ -r "$f" ]; then
+			cat "$f"
+		else
+			echo '{}'
+		fi
+		;;
+	cert)
+		json_init
+		if [ -f "$CA_DIR/ca.crt" ]; then
+			fp=$(cert_fp "$CA_DIR/ca.crt")
+			subject=$(openssl x509 -in "$CA_DIR/ca.crt" -noout -subject 2>/dev/null | sed 's/^subject=//')
+			not_after=$(openssl x509 -in "$CA_DIR/ca.crt" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+			serial=$(openssl x509 -in "$CA_DIR/ca.crt" -noout -serial 2>/dev/null | sed 's/^serial=//')
+			json_add_string fingerprint "$fp"
+			json_add_string subject "$subject"
+			json_add_string not_after "$not_after"
+			json_add_string serial "$serial"
+			json_add_boolean has_key "$([ -f "$CA_DIR/ca.key" ] && echo 1 || echo 0)"
+			json_add_boolean exists 1
+		else
+			json_add_boolean exists 0
+		fi
+		json_dump
+		;;
+	logs)
+		json_get_var lines lines
+		case "$lines" in ''|*[!0-9]*) lines=200 ;; esac
+		[ "$lines" -gt 1000 ] && lines=1000
+		# filter=clean：只看净化/删除动作。日志里 ALLOW/FAIL/YARA 的噪声
+		# 一分钟就能把 200 行窗口刷满，净化记录会被挤出去看不见。
+		json_get_var filter filter
+		case "$filter" in
+			clean) PAT='HTML-CLEAN|SEMANTIC|SEM-BLOCK|HIDE |HTML-SKIP-EMPTY' ;;
+			block) PAT='BLOCK|DENY|SNI-BLOCK|DNS-BLOCK' ;;
+			*) PAT='' ;;
+		esac
+		json_init
+		if [ -f "$LOG_FILE" ]; then
+			if [ -n "$PAT" ]; then
+				json_add_string log "$(grep -aE "$PAT" "$LOG_FILE" 2>/dev/null | tail -n "$lines")"
+			else
+				json_add_string log "$(tail -n "$lines" "$LOG_FILE" 2>/dev/null)"
+			fi
+		else
+			json_add_string log ""
+		fi
+		json_dump
+		;;
+	listread)
+		json_get_var target target
+		case "$target" in
+			passthrough) FILE=/etc/netsanitizer/passthrough.list ;;
+			decrypt)     FILE=/etc/netsanitizer/decrypt.list ;;
+			custom)      FILE=/etc/netsanitizer/rules.d/99-custom.txt ;;
+			semantic)    FILE="$SEM_FILE" ;;
+			*)           FILE="" ;;
+		esac
+		json_init
+		if [ -n "$FILE" ] && [ -f "$FILE" ]; then
+			json_add_string content "$(cat "$FILE")"
+		else
+			json_add_string content ""
+		fi
+		json_dump
+		;;
+	listwrite)
+		json_get_var target target
+		json_get_var content content
+		case "$target" in
+			passthrough) FILE=/etc/netsanitizer/passthrough.list ;;
+			decrypt)     FILE=/etc/netsanitizer/decrypt.list ;;
+			custom)      FILE=/etc/netsanitizer/rules.d/99-custom.txt ;;
+			semantic)    FILE="$SEM_FILE" ;;
+			*)           FILE="" ;;
+		esac
+		json_init
+		if [ -z "$FILE" ]; then
+			json_add_boolean ok 0
+			json_dump
+			exit 0
+		fi
+		if [ "$target" = "semantic" ]; then
+			write_semantic "$content"
+			case $? in
+				0) json_add_boolean ok 1 ;;
+				2) json_add_boolean ok 0; json_add_string error "JSON 无效或动作缺失，详见日志" ;;
+				*) json_add_boolean ok 0; json_add_string error "write failed" ;;
+			esac
+			json_dump
+			exit 0
+		fi
+		mkdir -p "$(dirname "$FILE")"
+		tmp="${FILE}.tmp.$$"
+		# 先写临时文件再原子替换：避免 LuCI 保存过程中被进程读到半截名单，
+		# 也避免磁盘满/权限错误时把原文件清空。
+		if ! printf '%s' "$content" > "$tmp"; then
+			rm -f "$tmp"
+			json_add_boolean ok 0
+			json_add_string error "write temp failed"
+			json_dump
+			exit 0
+		fi
+		chmod 644 "$tmp" 2>/dev/null
+		sync
+		if ! mv -f "$tmp" "$FILE"; then
+			rm -f "$tmp"
+			json_add_boolean ok 0
+			json_add_string error "replace failed"
+			json_dump
+			exit 0
+		fi
+		if [ "$target" = "custom" ]; then
+			# 规则文件已落盘；前端随后调用 reload 异步热重载
+			json_add_boolean ok 1
+			json_dump
+			exit 0
+		fi
+		# 直通/解密名单走 SIGHUP 的 reloadDomainLists 热载，无需整进程重启
+		( sleep 1; ubus call netsanitizer reload >/dev/null 2>&1 ) &
+		json_add_boolean ok 1
+		json_dump
+		;;
+	reload)
+		json_init
+		if start_reload; then
+			json_add_boolean ok 1
+			json_add_boolean started 1
+		else
+			# 已有重载在跑时不重复启动，前端继续轮询同一份结果
+			json_add_boolean ok 1
+			json_add_boolean started 0
+		fi
+		json_dump
+		;;
+	reload_edge)
+		# Rust 边缘（netsanitizer-edge）没有 SIGHUP 热载，规则只在进程启动时装载。
+		# 规则文件变更后必须重启边缘进程才能生效，否则流量侧继续用旧规则集
+		# （现象：Go 侧 rules=N，Rust 侧仍为旧值 N-2）。
+		json_init
+		_oldpid=$(pidof netsanitizer-edge 2>/dev/null | awk '{print $1}')
+		if [ -z "$_oldpid" ]; then
+			json_add_boolean ok 0
+			json_add_string error "netsanitizer-edge not running"
+			json_dump
+			exit 0
+		fi
+		kill -TERM "$_oldpid" 2>/dev/null
+		_n=0
+		_newpid=""
+		while [ $_n -lt 40 ]; do
+			sleep 1
+			_n=$((_n+1))
+			_newpid=$(pidof netsanitizer-edge 2>/dev/null | awk '{print $1}')
+			[ -n "$_newpid" ] && [ "$_newpid" != "$_oldpid" ] && break
+		done
+		if [ -z "$_newpid" ] || [ "$_newpid" = "$_oldpid" ]; then
+			json_add_boolean ok 0
+			json_add_string error "netsanitizer-edge did not restart"
+			json_add_int old_pid "$_oldpid"
+			json_dump
+			exit 0
+		fi
+		json_add_boolean ok 1
+		json_add_int old_pid "$_oldpid"
+		json_add_int new_pid "$_newpid"
+		json_add_int waited "$_n"
+		json_dump
+		;;
+	reloadresult)
+		if [ -s "$RELOAD_RESULT" ] && grep -q '"ok"' "$RELOAD_RESULT" 2>/dev/null; then
+			cat "$RELOAD_RESULT"
+		else
+			json_init
+			json_add_boolean ok 0
+			json_add_boolean pending 1
+			json_dump
+		fi
+		;;
+	rotate)
+		json_get_var confirm confirm
+		json_init
+		if [ "$confirm" != "ROTATE" ]; then
+			json_add_boolean ok 0
+			json_add_string error "confirmation required"
+			json_dump
+			exit 0
+		fi
+		mkdir -p "$BAK_DIR"
+		ts=$(date +%Y%m%d-%H%M%S)
+		# 旋转前备份旧 CA：cp 到临时文件再 mv，避免中途被打断留下半截备份
+		if [ -f "$CA_DIR/ca.crt" ]; then
+			cp -f "$CA_DIR/ca.crt" "$BAK_DIR/ca-$ts.crt.tmp" 2>/dev/null \
+				&& mv -f "$BAK_DIR/ca-$ts.crt.tmp" "$BAK_DIR/ca-$ts.crt"
+		fi
+		if [ -f "$CA_DIR/ca.key" ]; then
+			cp -f "$CA_DIR/ca.key" "$BAK_DIR/ca-$ts.key.tmp" 2>/dev/null \
+				&& mv -f "$BAK_DIR/ca-$ts.key.tmp" "$BAK_DIR/ca-$ts.key"
+		fi
+		rm -f "$CA_DIR/ca.crt" "$CA_DIR/ca.key"
+		( sleep 1; /etc/init.d/netsanitizer restart >/dev/null 2>&1 ) &
+		json_add_boolean ok 1
+		json_dump
+		;;
+	backup)
+		json_get_var mode mode
+		mkdir -p "$BAK_DIR"
+		ts=$(date +%Y%m%d-%H%M%S)
+		json_init
+		if [ ! -f "$CA_DIR/ca.crt" ]; then
+			json_add_boolean ok 0
+			json_add_string error "ca not generated yet"
+			json_dump
+			exit 0
+		fi
+		if [ "$mode" = "full" ]; then
+			if [ ! -f "$CA_DIR/ca.key" ]; then
+				json_add_boolean ok 0
+				json_add_string error "private key missing"
+				json_dump
+				exit 0
+			fi
+			name="netsanitizer-ca-$ts.tar.gz"
+			tar -czf "$BAK_DIR/$name" -C "$CA_DIR" ca.crt ca.key 2>/dev/null
+			chmod 600 "$BAK_DIR/$name"
+			mime="application/gzip"
+		else
+			name="netsanitizer-ca-$ts.crt"
+			cp -f "$CA_DIR/ca.crt" "$BAK_DIR/$name"
+			chmod 644 "$BAK_DIR/$name"
+			mime="application/x-x509-ca-cert"
+		fi
+		json_add_boolean ok 1
+		json_add_string name "$name"
+		json_add_string mime "$mime"
+		json_add_string size "$(stat -c %s "$BAK_DIR/$name" 2>/dev/null)"
+		json_add_string b64 "$(b64file "$BAK_DIR/$name")"
+		json_dump
+		;;
+	backups)
+		json_init
+		json_add_array "backups"
+		for f in "$BAK_DIR"/*; do
+			[ -f "$f" ] || continue
+			base=$(basename "$f")
+			safe_name "$base" || continue
+			json_add_object
+			json_add_string name "$base"
+			json_add_string size "$(stat -c %s "$f" 2>/dev/null)"
+			json_add_string mtime "$(date -r "$f" '+%Y-%m-%d %H:%M' 2>/dev/null || echo '')"
+			json_close_object
+		done
+		json_close_array
+		json_dump
+		;;
+	backup_get)
+		json_get_var name name
+		json_init
+		if ! safe_name "$name" || [ ! -f "$BAK_DIR/$name" ]; then
+			json_add_boolean ok 0
+			json_add_string error "not found"
+			json_dump
+			exit 0
+		fi
+		case "$name" in
+			*.tar.gz) mime="application/gzip" ;;
+			*.crt)    mime="application/x-x509-ca-cert" ;;
+			*)        mime="application/octet-stream" ;;
+		esac
+		json_add_boolean ok 1
+		json_add_string name "$name"
+		json_add_string mime "$mime"
+		json_add_string b64 "$(b64file "$BAK_DIR/$name")"
+		json_dump
+		;;
+	backup_del)
+		json_get_var name name
+		json_init
+		if ! safe_name "$name"; then
+			json_add_boolean ok 0
+			json_add_string error "invalid name"
+			json_dump
+			exit 0
+		fi
+		rm -f "$BAK_DIR/$name"
+		json_add_boolean ok 1
+		json_dump
+		;;
+	restore)
+		json_get_var name name
+		json_get_var filename filename
+		json_get_var b64 b64
+		mkdir -p "$BAK_DIR" "$CA_DIR"
+		tmp=$(mktemp -d /tmp/netsanitizer-ca-restore.XXXXXX 2>/dev/null)
+		[ -n "$tmp" ] || restore_fail "无法创建临时目录"
+		trap 'rm -rf "$tmp"' EXIT
+		src=""
+		crt=""
+		key=""
+		if [ -n "$b64" ]; then
+			case "$b64" in
+				data:*base64,*) b64=${b64#*base64,} ;;
+			esac
+			case "$filename" in
+				*.tar.gz|*.tgz) ;;
+				*) restore_fail "仅支持 .tar.gz 完整备份包" ;;
+			esac
+			printf '%s' "$b64" | openssl base64 -d -A -out "$tmp/upload.tar.gz" 2>/dev/null \
+				|| restore_fail "备份包 base64 解码失败"
+			[ -s "$tmp/upload.tar.gz" ] || restore_fail "备份包为空"
+			src="$tmp/upload.tar.gz"
+		elif [ -n "$name" ]; then
+			safe_name "$name" || restore_fail "非法的备份文件名"
+			case "$name" in
+				*.tar.gz)
+					src="$BAK_DIR/$name"
+					[ -f "$src" ] || restore_fail "备份包不存在"
+					;;
+				*.crt)
+					crt="$BAK_DIR/$name"
+					key="$BAK_DIR/${name%.crt}.key"
+					;;
+				*.key)
+					key="$BAK_DIR/$name"
+					crt="$BAK_DIR/${name%.key}.crt"
+					;;
+				*)
+					restore_fail "仅支持 .tar.gz 完整备份或成对的 .crt/.key"
+					;;
+			esac
+		else
+			restore_fail "缺少备份文件"
+		fi
+
+		if [ -n "$src" ]; then
+			[ -f "$src" ] || restore_fail "备份包不存在"
+			[ "$(stat -c %s "$src" 2>/dev/null || echo 0)" -le 4194304 ] || restore_fail "备份包超过 4 MB，已拒绝"
+			entries=$(tar -tzf "$src" 2>/dev/null) || restore_fail "无法读取 tar.gz 备份包"
+			for e in $entries; do
+				case "$e" in
+					ca.crt|ca.key|./ca.crt|./ca.key) ;;
+					*) restore_fail "备份包含非法条目：$e" ;;
+				esac
+			done
+			if ! printf '%s\n' "$entries" | grep -qxE '(\./)?ca\.crt' || ! printf '%s\n' "$entries" | grep -qxE '(\./)?ca\.key'; then
+				restore_fail "备份包必须同时包含 ca.crt 和 ca.key"
+			fi
+			types=$(tar -tvzf "$src" 2>/dev/null | awk 'substr($1,1,1) != "-" {print $0; exit}')
+			[ -z "$types" ] || restore_fail "备份包包含非普通文件条目"
+			tar -xzf "$src" -C "$tmp" 2>/dev/null || restore_fail "备份包解压失败"
+			[ -f "$tmp/ca.crt" ] && [ ! -L "$tmp/ca.crt" ] || restore_fail "备份包中的 ca.crt 不是普通文件"
+			[ -f "$tmp/ca.key" ] && [ ! -L "$tmp/ca.key" ] || restore_fail "备份包中的 ca.key 不是普通文件"
+			crt="$tmp/ca.crt"
+			key="$tmp/ca.key"
+		else
+			[ -f "$crt" ] && [ ! -L "$crt" ] || restore_fail "CA 证书不存在"
+			[ -f "$key" ] && [ ! -L "$key" ] || restore_fail "CA 私钥不存在（仅有 .crt 无法恢复签发能力）"
+		fi
+
+		ca_pair_check "$crt" "$key" || restore_fail "证书与私钥不匹配，或不是有效、未过期的 CA 证书"
+
+		ts=$(date +%Y%m%d-%H%M%S)
+		old=""
+		if [ -f "$CA_DIR/ca.crt" ] && [ -f "$CA_DIR/ca.key" ]; then
+			old="$BAK_DIR/netsanitizer-ca-pre-restore-$ts.tar.gz"
+			tar -czf "$old" -C "$CA_DIR" ca.crt ca.key 2>/dev/null \
+				|| restore_fail "当前 CA 自动备份失败，已中止恢复"
+			chmod 600 "$old"
+		fi
+
+		cp -f "$crt" "$tmp/install-ca.crt" 2>/dev/null || restore_fail "写入临时证书失败"
+		cp -f "$key" "$tmp/install-ca.key" 2>/dev/null || restore_fail "写入临时私钥失败"
+		chmod 644 "$tmp/install-ca.crt" 2>/dev/null
+		chmod 600 "$tmp/install-ca.key" 2>/dev/null
+		mv -f "$tmp/install-ca.crt" "$CA_DIR/ca.crt" || restore_fail "替换 CA 证书失败"
+		mv -f "$tmp/install-ca.key" "$CA_DIR/ca.key" || restore_fail "替换 CA 私钥失败"
+		chmod 700 "$CA_DIR" 2>/dev/null
+		chmod 644 "$CA_DIR/ca.crt" 2>/dev/null
+		chmod 600 "$CA_DIR/ca.key" 2>/dev/null
+		sync
+
+		# 与 rotate 一致：后台重启，避免 ubus 调用超时
+		( sleep 1; /etc/init.d/netsanitizer restart >/dev/null 2>&1 ) &
+
+		json_init
+		json_add_boolean ok 1
+		json_add_string fingerprint "$(cert_fp "$CA_DIR/ca.crt")"
+		json_add_string backup "$old"
+		json_add_boolean restarted 1
+		json_dump
+		;;
+	subupdate)
+		json_get_var name name
+		json_init
+		case "$name" in
+			''|*[!A-Za-z0-9_]*)
+				json_add_boolean ok 0
+				json_add_string error "invalid source name"
+				json_dump
+				exit 0
+				;;
+		esac
+		rm -f "/tmp/netsanitizer-sub-$name.res"
+		# 大列表（如 17MB 的 Spyware）下载 + 转换会超过 ubus 30s 上限，
+		# 因此放到后台 worker，前端轮询 subresult 取结果
+		( setsid /usr/libexec/rpcd/netsanitizer worker "$name" >"/tmp/netsanitizer-sub-$name.res" 2>/dev/null & )
+		json_add_boolean ok 1
+		json_add_boolean started 1
+		json_add_string name "$name"
+		json_dump
+		;;
+	subresult)
+		json_get_var name name
+		case "$name" in
+			''|*[!A-Za-z0-9_]*)
+				json_init
+				json_add_boolean ok 0
+				json_add_string error "invalid source name"
+				json_dump
+				exit 0
+				;;
+		esac
+		res="/tmp/netsanitizer-sub-$name.res"
+		if [ -s "$res" ] && grep -q '"ok"' "$res" 2>/dev/null; then
+			cat "$res"
+		else
+			json_init
+			json_add_boolean ok 0
+			json_add_boolean pending 1
+			json_dump
+		fi
+		;;
+	substats)
+		json_init
+		json_add_array "sources"
+		# 两份规则目录都要扫：dns_only=1 的源（追踪/间谍类几十万条域名）落在
+		# /etc/netsanitizer/dns-only/，只扫 rules.d 会让它们永远显示"未编译"，而其实
+		# 文件早就在、规则也在 DNS 前置里生效。
+		for dir in /etc/netsanitizer/rules.d /etc/netsanitizer/dns-only; do
+			scope="http"
+			[ "$dir" = "/etc/netsanitizer/dns-only" ] && scope="dns"
+			for f in "$dir"/60-*.txt; do
+				[ -f "$f" ] || continue
+				base=$(basename "$f" .txt)
+				base=${base#60-}
+				json_add_object
+				json_add_string name "$base"
+				json_add_string scope "$scope"
+				json_add_string lines "$(wc -l < "$f" | tr -d ' ')"
+				json_add_string mtime "$(date -r "$f" '+%Y-%m-%d %H:%M' 2>/dev/null || echo '')"
+				json_close_object
+			done
+		done
+		json_close_array
+		# 单源最近一次更新结果（手动与 cron 自动更新共用 /tmp/netsanitizer-sub-<name>.res），
+		# 前端据此把"未编译"换成"上次更新失败：<原因>"，不再出现无声失败。
+		json_add_array "results"
+		for f in /tmp/netsanitizer-sub-*.res; do
+			[ -s "$f" ] || continue
+			base=$(basename "$f" .res)
+			base=${base#netsanitizer-sub-}
+			json_add_object
+			json_add_string name "$base"
+			json_add_string ok "$(jsonfilter -i "$f" -e '@.ok' 2>/dev/null)"
+			json_add_string error "$(jsonfilter -i "$f" -e '@.error' 2>/dev/null)"
+			json_add_string lines "$(jsonfilter -i "$f" -e '@.lines' 2>/dev/null)"
+			json_close_object
+		done
+		json_close_array
+		json_dump
+		;;
+	guardstatus)
+		mode=$(uci get netsanitizer_guard.main.mode 2>/dev/null)
+		[ -z "$mode" ] && mode=shadow
+		enabled=$(uci get netsanitizer_guard.main.enabled 2>/dev/null)
+		pid=$(proc_pid netsanitizer-guard)
+		[ -n "$pid" ] && running=true || running=false
+		[ "$enabled" = "1" ] && en=true || en=false
+		body=""
+		if [ -s /tmp/netsanitizer-guard/status.json ]; then
+			body=$(sed 's/^[[:space:]]*{//; s/}[[:space:]]*$//' /tmp/netsanitizer-guard/status.json)
+			[ -n "$body" ] && body="$body,"
+		fi
+		printf '{%s"running":%s,"enabled":%s,"uci_mode":"%s","pid":"%s"}\n' \
+			"$body" "$running" "$en" "$mode" "$pid"
+		;;
+	security_status)
+		dns="{}"; c2="{}"
+		[ -s /tmp/netsanitizer-security/dns.json ] && dns=$(cat /tmp/netsanitizer-security/dns.json 2>/dev/null)
+		[ -s /tmp/netsanitizer-security/c2-local.json ] && c2=$(cat /tmp/netsanitizer-security/c2-local.json 2>/dev/null) || { [ -s /tmp/netsanitizer-security/c2.json ] && c2=$(cat /tmp/netsanitizer-security/c2.json 2>/dev/null); }
+		json_init
+		json_add_string "dns" "$dns"
+		json_add_string "c2" "$c2"
+		json_dump
+		;;
+	security_actions)
+		f=/etc/netsanitizer/security-c2-actions.tsv
+		raw=""
+		[ -f "$f" ] && raw=$(cat "$f" 2>/dev/null)
+		json_init
+		json_add_string raw "$raw"
+		json_dump
+		;;
+	security_action)
+		json_get_var action action
+		json_get_var key key
+		json_get_var note note
+		json_init
+		case "$action" in ack|mute|open|note) ;; *)
+			json_add_boolean ok 0
+			json_add_string error "bad action"
+			json_dump
+			exit 0
+			;;
+		esac
+		case "$key" in ''|*[!A-Za-z0-9_.|:-]*)
+			json_add_boolean ok 0
+			json_add_string error "bad key"
+			json_dump
+			exit 0
+			;;
+		esac
+		key=$(printf '%s' "$key" | cut -c1-256)
+		note=$(printf '%s' "$note" | tr '\t\r\n' '   ' | cut -c1-160)
+		f=/etc/netsanitizer/security-c2-actions.tsv
+		mkdir -p /etc/netsanitizer
+		tmp="$f.tmp.$$"
+		now=$(date +%s)
+		if [ "$action" = "note" ]; then
+			awk -F '\t' -v k="$key" -v t="$now" -v n="$note" '
+				BEGIN { OFS="\t"; found=0 }
+				$1 == k { print $1, ($2 == "" ? "open" : $2), t, n; found=1; next }
+				{ print }
+				END { if (!found) print k, "open", t, n }
+			' "$f" > "$tmp" 2>/dev/null || printf '%s\topen\t%s\t%s\n' "$key" "$now" "$note" > "$tmp"
+		else
+			awk -F '\t' -v k="$key" -v s="$action" -v t="$now" '
+				BEGIN { OFS="\t"; found=0 }
+				$1 == k { print $1, s, t, $4; found=1; next }
+				{ print }
+				END { if (!found) print k, s, t, "" }
+			' "$f" > "$tmp" 2>/dev/null || printf '%s\t%s\t%s\t\n' "$key" "$action" "$now" > "$tmp"
+		fi
+		mv "$tmp" "$f"
+		json_add_boolean ok 1
+		json_dump
+		;;
+	security_unban)
+		json_get_var ip ip
+		json_init
+		if [ -z "$ip" ]; then
+			json_add_boolean "ok" 0
+			json_add_string "error" "missing ip"
+			json_dump
+			exit 0
+		fi
+		if /usr/bin/netsanitizer-security unban "$ip" >/tmp/netsanitizer-security-unban.log 2>&1; then
+			mkdir -p /tmp/netsanitizer-security
+			printf '%s\n' "$ip" >> /tmp/netsanitizer-security/unban.request
+			json_add_boolean "ok" 1
+		else
+			json_add_boolean "ok" 0
+			json_add_string "error" "unban failed"
+		fi
+		json_dump
+		;;
+	ips_status)
+		if [ -s /tmp/netsanitizer-ips/status.json ]; then
+			cat /tmp/netsanitizer-ips/status.json
+		else
+			printf '{"running":false,"mode":"shadow","lists":0,"bans":0}\n'
+		fi
+		;;
+	yara_status)
+		if [ -s /tmp/netsanitizer-yara/status.json ]; then
+			cat /tmp/netsanitizer-yara/status.json
+		else
+			printf '{"running":false,"mode":"shadow","scans":0,"hits":0}\n'
+		fi
+		;;
+	components)
+		json_init
+		json_add_object "components"
+		for c in "dns:netsanitizerd-full" "rust:netsanitizer-engine" "semantic:netsanitizer-engine" "guard:netsanitizer-guard" "flow:netsanitizer-flow-rs" "dfi:netsanitizer-dfi" "media:netsanitizer-media-tap" "ips:netsanitizer-ips" "yara:netsanitizer-yara" "html:netsanitizer-html"; do
+			name=${c%%:*}
+			pat=${c#*:}
+			case "$name" in
+				dns) pid=$(pidof netsanitizerd-full.a netsanitizerd-full.b netsanitizerd-full netsanitizerd 2>/dev/null | awk '{print $1}') ;;
+				dfi) pid=$(pidof netsanitizer-dfi netsanitizer-dfi-rs 2>/dev/null | awk '{print $1}') ;;
+				*)   pid=$(proc_pid "$pat") ;;
+			esac
+			procname=""
+			[ -n "$pid" ] && procname=$(cat "/proc/$pid/comm" 2>/dev/null)
+			[ -z "$procname" ] && procname="$pat"
+			json_add_object "$name"
+			json_add_string "process" "$procname"
+			json_add_string "pid" "$pid"
+			json_add_boolean "running" "$([ -n "$pid" ] && echo 1 || echo 0)"
+			json_close_object
+		done
+		json_close_object
+		json_dump
+		;;
+	health)
+		if [ -x /usr/bin/netsanitizer-health ]; then
+			out=$(/usr/bin/netsanitizer-health 2>/tmp/netsanitizer-health.err)
+			rc=$?
+			if [ -n "$out" ]; then
+				printf '%s\n' "$out"
+			else
+				json_init
+				json_add_boolean ok 0
+				json_add_string error "$(cat /tmp/netsanitizer-health.err 2>/dev/null)"
+				json_dump
+			fi
+		else
+			json_init
+			json_add_boolean ok 0
+			json_add_string error "netsanitizer-health missing"
+			json_dump
+		fi
+		;;
+	rulesaudit)
+		if [ -s /tmp/netsanitizer-rules-audit.json ]; then
+			cat /tmp/netsanitizer-rules-audit.json
+		else
+			json_init
+			json_add_boolean ok 0
+			json_add_string error "no rules audit report"
+			json_dump
+		fi
+		;;
+	rulesaudit_refresh)
+		if [ ! -x /usr/bin/netsanitizer-rules-audit ]; then
+			json_init
+			json_add_boolean ok 0
+			json_add_string error "netsanitizer-rules-audit missing"
+			json_dump
+		elif /usr/bin/netsanitizer-rules-audit -dir /etc/netsanitizer/rules.d -log /var/log/netsanitizer.log \
+			-stats '/etc/netsanitizer/stats-*.json' -out /tmp/netsanitizer-rules-audit.json >/tmp/netsanitizer-rules-audit.log 2>&1; then
+			json_init
+			json_add_boolean ok 1
+			json_dump
+		else
+			json_init
+			json_add_boolean ok 0
+			json_add_string error "$(tail -n 3 /tmp/netsanitizer-rules-audit.log 2>/dev/null | tr '\n' ' ')"
+			json_dump
+		fi
+		;;
+	media_status)
+		enabled=$(uci get netsanitizer.main.media_tap_enabled 2>/dev/null)
+		[ "$enabled" = "1" ] && enabled=true || enabled=false
+		pid=$(proc_pid netsanitizer-media-tap)
+		[ -n "$pid" ] && running=true || running=false
+		chroot=$(uci get netsanitizer.main.media_tap_chroot 2>/dev/null)
+		[ -z "$chroot" ] && chroot=/opt/alpine323
+		ffmpeg=$(uci get netsanitizer.main.media_tap_ffmpeg 2>/dev/null)
+		[ -z "$ffmpeg" ] && ffmpeg=/usr/bin/ffmpeg
+		body=""
+		if [ -s /tmp/netsanitizer-media/status.json ]; then
+			body=$(sed 's/^[[:space:]]*{//; s/}[[:space:]]*$//' /tmp/netsanitizer-media/status.json)
+			[ -n "$body" ] && body="$body,"
+		fi
+		printf '{%s"running":%s,"enabled":%s,"pid":"%s","uci_chroot":"%s","uci_ffmpeg":"%s"}\n' \
+			"$body" "$running" "$enabled" "$pid" "$chroot" "$ffmpeg"
+		;;
+	media_verdicts)
+		json_get_var limit limit
+		case "$limit" in ''|*[!0-9]*) limit=20 ;; esac
+		[ "$limit" -gt 200 ] && limit=200
+		json_init
+		json_add_string raw "$(tail -n "$limit" /tmp/netsanitizer-media/verdicts.jsonl 2>/dev/null)"
+		json_dump
+		;;
+	component_restart)
+		json_get_var target target
+		json_init
+		case "$target" in
+			dns)
+				# 注意：这里不是重启，是 SIGHUP 热载规则/名单；DNS 主进程常驻不中断
+				pids=$(pidof netsanitizerd-full.a netsanitizerd-full.b netsanitizerd-full netsanitizerd 2>/dev/null)
+				pid="$pids"
+				[ -n "$pids" ] && kill -HUP $pids
+				;;
+			rust)
+				pid=$(proc_pid netsanitizer-engine)
+				[ -n "$pid" ] && kill "$pid"
+				;;
+			semantic)
+				pid=$(proc_pid netsanitizer-engine)
+				[ -n "$pid" ] && kill "$pid"
+				;;
+			flow)
+				pid=$(proc_pid netsanitizer-flow-rs)
+				[ -n "$pid" ] && kill "$pid"
+				;;
+			dfi)
+				pids=$(pidof netsanitizer-dfi netsanitizer-dfi-rs 2>/dev/null)
+				[ -z "$pids" ] && pids=$(proc_pid netsanitizer-dfi)
+				pid=$(echo "$pids" | awk '{print $1}')
+				[ -n "$pids" ] && kill $pids
+				;;
+			guard)
+				pid=$(proc_pid netsanitizer-guard)
+				[ -n "$pid" ] && kill "$pid"
+				;;
+			media)
+				pid=$(proc_pid netsanitizer-media-tap)
+				[ -n "$pid" ] && kill "$pid"
+				;;
+			ips)
+				pid=$(proc_pid netsanitizer-ips)
+				[ -n "$pid" ] && kill "$pid"
+				;;
+			yara)
+				pid=$(proc_pid netsanitizer-yara)
+				[ -n "$pid" ] && kill "$pid"
+				;;
+			html)
+				pid=$(proc_pid netsanitizer-html)
+				[ -n "$pid" ] && kill "$pid"
+				;;
+			*)
+				json_add_boolean ok 0
+				json_add_string error "unknown component"
+				json_dump
+				exit 0
+				;;
+		esac
+		if [ -z "$pid" ]; then
+			json_add_boolean ok 0
+			json_add_string error "not running"
+		else
+			json_add_boolean ok 1
+			json_add_string target "$target"
+			json_add_string pid "$pid"
+		fi
+		json_dump
+		;;
+	statsdays)
+		json_get_var days days
+		case "$days" in
+			''|*[!0-9]*) days=30 ;;
+		esac
+		[ "$days" -lt 7 ] && days=7
+		[ "$days" -gt 30 ] && days=30
+		# 守护进程定期读取该文件热更新保留天数，无需重启
+		mkdir -p /etc/netsanitizer
+		printf '%s\n' "$days" > /etc/netsanitizer/stats_days
+		uci -q set netsanitizer.main.stats_days="$days"
+		uci -q commit netsanitizer
+		json_init
+		json_add_boolean ok 1
+		json_add_int days "$days"
+		json_dump
+		;;
+	subconfig)
+		json_get_var auto auto
+		json_get_var hours hours
+		json_get_var path path
+		case "$auto" in 0|1) ;; *) auto=1 ;; esac
+		case "$hours" in
+			''|*[!0-9]*) hours=12 ;;
+		esac
+		[ "$hours" -lt 1 ] && hours=12
+		# 上限应是 168（7 天），原写成 720 会让 169–720 小时不被钳制
+		[ "$hours" -gt 168 ] && hours=168
+		case "$path" in auto|direct|proxy) ;; *) path=auto ;; esac
+		uci -q set netsanitizer.main.sub_auto="$auto"
+		uci -q set netsanitizer.main.sub_hours="$hours"
+		uci -q set netsanitizer.main.sub_path="$path"
+		uci -q commit netsanitizer
+		json_init
+		json_add_boolean ok 1
+		json_add_string auto "$auto"
+		json_add_int hours "$hours"
+		json_add_string path "$path"
+		json_dump
+		;;
+	yara_rules_list)
+		json_init
+		json_add_string user_dir "$YARA_USER_DIR"
+		json_add_array "rules"
+		for f in "$YARA_CORE_DIR"/*.yar "$YARA_CORE_DIR"/*.yara \
+			"$YARA_USER_DIR"/*.yar "$YARA_USER_DIR"/*.yara \
+			"$YARA_USER_DIR"/*.yar.disabled "$YARA_USER_DIR"/*.yara.disabled; do
+			[ -f "$f" ] || continue
+			base=${f##*/}
+			dir=${f%/*}
+			case "$dir" in
+				"$YARA_CORE_DIR") scope=core; display=$base; enabled=1 ;;
+				*) scope=user ;;
+			esac
+			case "$base" in
+				*.disabled)
+					display=${base%.disabled}
+					enabled=0
+					;;
+				*) display=$base; enabled=1 ;;
+			esac
+			json_add_object
+			json_add_string name "$display"
+			json_add_string file "$base"
+			json_add_string scope "$scope"
+			json_add_boolean enabled "$enabled"
+			json_add_int size "$(wc -c < "$f" 2>/dev/null)"
+			json_add_int mtime "$(date -r "$f" +%s 2>/dev/null || echo 0)"
+			json_close_object
+		done
+		json_close_array
+		json_dump
+		;;
+	yara_rule_get)
+		json_get_var name name
+		json_get_var scope scope
+		[ -z "$scope" ] && scope=user
+		json_init
+		if ! yara_safe_name "$name"; then
+			json_add_boolean ok 0
+			json_add_string error "invalid rule name"
+			json_dump
+			exit 0
+		fi
+		path=$(yara_rule_path "$scope" "$name")
+		if [ ! -f "$path" ]; then
+			json_add_boolean ok 0
+			json_add_string error "not found"
+			json_dump
+			exit 0
+		fi
+		json_add_boolean ok 1
+		json_add_string name "$name"
+		json_add_string scope "$scope"
+		json_add_string source "$(cat "$path" 2>/dev/null)"
+		json_dump
+		;;
+	yara_rule_check)
+		json_get_var source source
+		json_init
+		tmp="/tmp/yara-check-$$.yar"
+		printf '%s' "$source" > "$tmp" 2>/dev/null
+		bytes=$(wc -c < "$tmp" 2>/dev/null)
+		case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+		if [ "$bytes" -eq 0 ] || [ "$bytes" -gt 524288 ]; then
+			rm -f "$tmp"
+			json_add_boolean ok 0
+			json_add_string error "规则为空或超过 512KB"
+			json_dump
+			exit 0
+		fi
+		check=$(yara_compile "$tmp")
+		rm -f "$tmp"
+		case "$check" in
+			*'"ok":true'*)
+				json_add_boolean ok 1
+				json_add_string check "$check"
+				;;
+			*)
+				err=$(printf '%s' "$check" | jsonfilter -e '@.error' 2>/dev/null)
+				[ -n "$err" ] || err="${check:-compile failed}"
+				json_add_boolean ok 0
+				json_add_string error "$err"
+				;;
+		esac
+		json_dump
+		;;
+	yara_rule_save)
+		json_get_var name name
+		json_get_var source source
+		json_init
+		if ! yara_safe_name "$name"; then
+			json_add_boolean ok 0
+			json_add_string error "文件名只允许字母数字 . _ -，且必须以 .yar/.yara 结尾"
+			json_dump
+			exit 0
+		fi
+		mkdir -p "$YARA_USER_DIR" "$YARA_BAK_DIR" "$YARA_TRASH_DIR"
+		tmp="/tmp/yara-save-$$.yar"
+		printf '%s' "$source" > "$tmp" 2>/dev/null
+		bytes=$(wc -c < "$tmp" 2>/dev/null)
+		case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+		if [ "$bytes" -eq 0 ] || [ "$bytes" -gt 524288 ]; then
+			rm -f "$tmp"
+			json_add_boolean ok 0
+			json_add_string error "规则为空或超过 512KB"
+			json_dump
+			exit 0
+		fi
+		check=$(yara_compile "$tmp")
+		case "$check" in
+			*'"ok":true'*) ;;
+			*)
+				rm -f "$tmp"
+				err=$(printf '%s' "$check" | jsonfilter -e '@.error' 2>/dev/null)
+				[ -n "$err" ] || err="${check:-compile failed}"
+				json_add_boolean ok 0
+				json_add_string error "$err"
+				json_dump
+				exit 0
+				;;
+		esac
+		dest="$YARA_USER_DIR/$name"
+		if [ -f "$dest" ]; then
+			cp -f "$dest" "$YARA_BAK_DIR/$name.$(date +%s)" 2>/dev/null
+			old=$(ls -1t "$YARA_BAK_DIR/$name".* 2>/dev/null | tail -n +4)
+			[ -n "$old" ] && rm -f $old
+		fi
+		mv -f "$tmp" "$dest"
+		chmod 644 "$dest" 2>/dev/null
+		json_add_boolean ok 1
+		json_add_string name "$name"
+		json_add_int size "$bytes"
+		json_add_string check "$check"
+		json_add_int reload_in_ms 2000
+		json_dump
+		;;
+	yara_rule_delete)
+		json_get_var name name
+		json_init
+		if ! yara_safe_name "$name"; then
+			json_add_boolean ok 0
+			json_add_string error "invalid rule name"
+			json_dump
+			exit 0
+		fi
+		mkdir -p "$YARA_TRASH_DIR"
+		path="$YARA_USER_DIR/$name"
+		if [ ! -f "$path" ]; then
+			json_add_boolean ok 0
+			json_add_string error "not found"
+			json_dump
+			exit 0
+		fi
+		mv -f "$path" "$YARA_TRASH_DIR/$name.$(date +%s)" 2>/dev/null
+		json_add_boolean ok 1
+		json_add_string name "$name"
+		json_add_int reload_in_ms 2000
+		json_dump
+		;;
+	yara_rule_toggle)
+		json_get_var name name
+		json_get_var enabled enabled
+		case "$enabled" in 1|true|True) enabled=1 ;; *) enabled=0 ;; esac
+		json_init
+		if ! yara_safe_name "$name"; then
+			json_add_boolean ok 0
+			json_add_string error "invalid rule name"
+			json_dump
+			exit 0
+		fi
+		active="$YARA_USER_DIR/$name"
+		disabled="$active.disabled"
+		if [ "$enabled" = "1" ]; then
+			[ -f "$disabled" ] && mv -f "$disabled" "$active"
+		else
+			[ -f "$active" ] && mv -f "$active" "$disabled"
+		fi
+		if [ -f "$active" ] || [ -f "$disabled" ]; then
+			json_add_boolean ok 1
+			json_add_string name "$name"
+			json_add_int reload_in_ms 2000
+		else
+			json_add_boolean ok 0
+			json_add_string error "not found"
+		fi
+		json_dump
+		;;
+	yara_rule_test)
+		json_get_var source source
+		json_get_var sample sample
+		json_init
+		tmp="/tmp/yara-test-$$.yar"
+		smp="/tmp/yara-sample-$$.bin"
+		printf '%s' "$source" > "$tmp" 2>/dev/null
+		printf '%s' "$sample" > "$smp" 2>/dev/null
+		bytes=$(wc -c < "$tmp" 2>/dev/null)
+		sbytes=$(wc -c < "$smp" 2>/dev/null)
+		case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+		case "$sbytes" in ''|*[!0-9]*) sbytes=0 ;; esac
+		if [ "$bytes" -eq 0 ] || [ "$bytes" -gt 524288 ]; then
+			rm -f "$tmp" "$smp"
+			json_add_boolean ok 0
+			json_add_string error "规则为空或超过 512KB"
+			json_dump
+			exit 0
+		fi
+		if [ "$sbytes" -gt 65536 ]; then
+			rm -f "$tmp" "$smp"
+			json_add_boolean ok 0
+			json_add_string error "样例超过 64KB"
+			json_dump
+			exit 0
+		fi
+		result=$(yara_test_rule "$tmp" "$smp")
+		rm -f "$tmp" "$smp"
+		printf '%s\n' "${result:-{\"ok\":false,\"error\":\"test failed\"}}"
+		;;
+	esac
+	;;
+esac

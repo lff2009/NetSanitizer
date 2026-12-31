@@ -1,0 +1,10 @@
+# 需要交给 Go 解密面的域名（后缀匹配，每行一个，# 开头为注释）。
+# 用途：Rust 主边缘无法兼容终止时，通过 SCM_RIGHTS 把已连接 socket 递到
+# Go，由 Go 继续 TLS 终止并执行完整内容改写。适合证书固定/mTLS、需要上游
+# 代理、需要 uTLS、ECH 无法试解密、仅 RSA 客户端等场景。
+# 协议层自动委托：无 SNI、ClientHello 带 ECH、客户端不提供 ECDSA P-256。
+#
+# 示例：
+# github.com
+# githubusercontent.com
+# githubassets.com

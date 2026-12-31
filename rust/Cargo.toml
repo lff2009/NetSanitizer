@@ -1,0 +1,107 @@
+[package]
+name = "netsanitizer-engine"
+version = "0.1.0"
+edition = "2021"
+description = "NetSanitizer Rust engine: network URL filter + semantic JSON filter"
+license = "MIT"
+
+[lib]
+name = "netsanitizer_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "netsanitizer-engine"
+path = "src/main.rs"
+
+[[bin]]
+name = "netsanitizer-dfi"
+path = "src/dfi_main.rs"
+
+[[bin]]
+name = "netsanitizer-flow"
+path = "src/flow_main.rs"
+
+[[bin]]
+name = "netsanitizer-guard"
+path = "src/guard_main.rs"
+
+[[bin]]
+name = "netsanitizerd-rs"
+path = "src/edge_main.rs"
+
+[[bin]]
+name = "netsanitizer-edge-supervisor"
+path = "src/edge_supervisor.rs"
+
+[[bin]]
+name = "netsanitizer-edge"
+path = "src/edge_proxy.rs"
+
+[[bin]]
+name = "netsanitizer-ips"
+path = "src/ips_main.rs"
+
+[[bin]]
+name = "netsanitizer-yara"
+path = "src/yara_main.rs"
+
+[[bin]]
+name = "netsanitizer-html"
+path = "src/html_main.rs"
+
+[dependencies]
+base64 = "0.22"
+yara-x = { version = "1.25", default-features = false, features = ["pe-module", "elf-module", "math-module", "hash-module", "time-module"] }
+aes = "0.8"
+aes-gcm = "0.10"
+ahash = "0.8"
+aho-corasick = "1.1"
+arc-swap = "1.7"
+bytes = "1"
+crossbeam-channel = "0.5"
+http-body-util = "0.1"
+http-body = "1"
+hickory-proto = "0.26.4"
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio", "http1", "http2"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+libc = "0.2"
+rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
+quinn = "0.11"
+regex = "1.11"
+regex-syntax = "0.8"
+roxmltree = "0.20"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+socket2 = { version = "0.5", features = ["all"] }
+sonic-rs = "0.5"
+fst = "0.4"
+memmap2 = "0.9"
+hmac = "0.12"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
+url = "2"
+webpki-roots = "0.26"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+hyperscan = { version = "0.3", optional = true, features = ["compile", "runtime"] }
+lol_html = "3.0.2"
+encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.yara-unwind]
+inherits = "release"
+panic = "unwind"
+
+[features]
+hyperscan = ["dep:hyperscan"]

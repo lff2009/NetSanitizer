@@ -1,0 +1,72 @@
+# 红果/番茄高置信广告 host-only 规则（URL 层兜底 + 握手前 $sni 导出）
+#
+# 这些 host 的广告素材/分片地址通常是 /video/tos/... 这类无扩展名路径，
+# $mp4 不会命中。这里只用 host 锚点，不依赖扩展名。
+#
+# $sni 导出：精确 host 与 host 通配都能在 ClientHello 阶段判定
+# （r152 起通配 $sni 生效，要求至少两段锚定；过宽模式如 ||*^ 仍被拒）。
+# 红果这类 App 做了证书固定，MITM 必然握手失败，握手前阻断是唯一有效路径。
+# sni_block.txt 保留为手工应急列表。
+
+||p3-ad-sign.byteimg.com^$sni
+||p6-ad-sign.byteimg.com^$sni
+||p9-ad-sign.byteimg.com^$sni
+||p26-orange-sign.byteimg.com^$sni
+||p*-ad-sign.byteimg.com^$sni
+||p*-orange-sign.byteimg.com^$sni
+
+||ads0-normal-lq.zijieapi.com^$sni
+||ads1-normal-lq.zijieapi.com^$sni
+||ads2-normal-lq.zijieapi.com^$sni
+||ads3-normal-lq.zijieapi.com^$sni
+||ads4-normal-lq.zijieapi.com^$sni
+||ads5-normal-lq.zijieapi.com^$sni
+||ads3-normal-lf.zijieapi.com^$sni
+||ads5-normal-lf.zijieapi.com^$sni
+||ads*-normal-*.zijieapi.com^$sni
+
+||v5-daily-cm-reading-ad.qznovelvod.com^$sni
+||v13-reading-ad.qznovelvod.com^$sni
+||v5-ex-reading-ad.qznovelvod.com^$sni
+||v5-dj-reading-ad.qznovelvod.com^$sni
+||v5-se-ex-mc-reading-ad.qznovelvod.com^$sni
+||v5-se-gddgtc-reading-ad.qznovelvod.com^$sni
+||v5-se-sjy-daily-reading-ad.qznovelvod.com^$sni
+||v95-se-zjwztc-reading-ad.qznovelvod.com^$sni
+||v*-reading-ad.qznovelvod.com^$sni
+
+||mon11-misc-lq.fqnovel.com^$sni
+||mon11-misc-lq.fqnovel.com^
+||mon*-misc*-lq.fqnovel.com^$sni
+
+# P1：视频 CDN 只做路径级兜底，不按 host 封死，避免误伤正片。
+# 只有 URL 路径明确带广告段时才命中；普通 /video/tos/ 正片继续放行。
+||v5-ex-reading-video-a.qznovelvod.com/ad/
+||v5-ex-reading-video-a.qznovelvod.com/ads/
+||v5-ex-reading-video-a.qznovelvod.com/adv/
+||v5-ex-reading-video-a.qznovelvod.com/advert/
+||v5-ex-reading-video-a.qznovelvod.com/promotion/
+
+# P3：CDN 路径复用兜底。
+# host 被换成泛解析 CDN（xxxx.bdcgslb.com）或裸 IP，原域名塞进路径，
+# 按 host 锚定的规则全部失效。这里按路径里的原域名判定，
+# 只匹配广告标识，不匹配 reading-video / dyseries 等正片段。
+/\/[a-z0-9-]*-ad-sign\.byteimg\.com\//
+/\/[a-z0-9-]*-orange-sign\.byteimg\.com\//
+/\/[a-z0-9-]*reading-ad[a-z0-9-]*\.qznovelvod\.com\//
+/\/ads[0-9]*-normal-[a-z0-9]+\.zijieapi\.com\//
+/\/mon[0-9]+-misc[a-z0-9-]*\.fqnovel\.com\//
+
+# 2026-12-29：红果 App 实际访问但规则库完全没覆盖的两类偏广告域（cert-reject 取证）
+# 1) pitaya.bytedance.com：AB/广告策略配置下发，封掉不影响正片播放与登录；
+# 2) log*-applog*-lq.fqnovel.com：广告/行为埋点（mon* 已覆盖，applog 系漏了）。
+||pitaya.bytedance.com^$sni
+||pitaya.bytedance.com^
+||log5-applog-lq.fqnovel.com^$sni
+||log5-applog-lq.fqnovel.com^
+||log*-applog*-lq.fqnovel.com^$sni
+||log*-applog*-lq.fqnovel.com^
+# rt 前缀埋点（rtlog5-applog-lq）不被上面 log* 通配覆盖，单独补一条前缀通配
+||rtlog*-applog*-lq.fqnovel.com^$sni
+||rtlog*-applog*-lq.fqnovel.com^
+

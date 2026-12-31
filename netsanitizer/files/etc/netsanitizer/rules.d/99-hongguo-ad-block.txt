@@ -1,0 +1,11 @@
+! 红果短剧共用视频 CDN 广告桶（0f0753）
+! 正片走 6fcc8e 桶（er=1、ds=6），广告素材走 0f0753 桶且 er=0。
+! 生产二进制按第一个 $ 切分修饰符，正则内不能出现 $ 锚点，改用 &/# 作参数边界。
+!
+! 2026-12-29：原规则把 ^https://v*-reading-video*.qznovelvod.com 锚在 host 开头，
+! 红果把 host 换成随机子域 CDN（xxxx.bdcgslb.com）后，原域名只出现在 URL 路径里，
+! 该写法永不命中（probe 实测 rule_blocked=false，日志里对应请求 reason=rule-allow 放行）。
+! 这里改成在路径内任意位置匹配，直连与中转两种形态都覆盖，仍然只认广告桶，不封 host。
+/\/v[0-9a-z_-]+-reading-video[a-z0-9_.-]*\.qznovelvod\.com\/[^#]*tos-cn-v-0f0753[^#]*/
+! 兜底：桶名将来换掉时，按 er=0（广告标记，正片固定 er=1）继续判定，同样不锚 host。
+/\/v[0-9a-z_-]+-reading-video[a-z0-9_.-]*\.qznovelvod\.com\/[^#]*\/video\/tos\/[^#]*[?&]er=0[&#]/

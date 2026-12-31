@@ -1,0 +1,357 @@
+config netsanitizer 'main'
+	option enabled '0'
+	option mode 'transparent'
+	option listen '[::]:18080'
+	# 1=接管对应协议族；0=该协议族不生成 TPROXY/QUIC/DoT 规则，流量直连
+	option filter_ipv4 '1'
+	option filter_ipv6 '1'
+	option instances '0'
+	# Rust edge 独立进程的 Tokio worker/blocking 上限；0=自动，最多 4
+	# 这两个值由 /etc/init.d/netsanitizer-edge 转成 NETSANITIZER_TOKIO_WORKERS / NETSANITIZER_BLOCKING_THREADS
+	option rust_workers '0'
+	option rust_blocking_threads '8'
+	# multi=每端口一个进程（默认，故障隔离）；single=单进程多监听（共享规则/连接池，省内存）
+	option process_mode 'multi'
+	# Rust 边缘进程数与接收分片：1 个进程 + 多分片时规则快照/证书缓存只留一份
+	# （实测 2 进程 345MB → 1 进程 178MB）；需要故障隔离再调成 2-4。
+	option rust_instances '1'
+	option edge_shards '4'
+	option edge_h3_shards '2'
+	option go_maxprocs '2'
+	# A/B 分流：conn=每连接轮询（上游有 NAT 时默认）；client=按源 IP；dest=按目标 IP
+	option ab_split 'conn'
+	option threads '0'
+	option timezone 'Asia/Shanghai'
+	option ca_dir '/etc/netsanitizer/certs'
+	option ca_key_protected '0'
+	option cert_algo 'auto'
+	option cert_cache '4096'
+	option leaf_ttl '168h'
+
+	# ===== 解密策略 =====
+	# smart    只解密规则集命中的广告/统计域名与显式 decrypt 域名；普通站点直通
+	# all      除直通名单外全部解密（过滤最彻底，CPU/兼容性开销最大）
+	# url-only 仍解密 TLS，但只做 URL 级过滤，不缓冲响应体
+	option decrypt_mode 'all'
+
+	# ===== SNI 前置阻断 =====
+	# 1=TLS 握手前按精确 host 直接阻断；用于 HTTPDNS/证书固定 App（如红果）。
+	# 只接受精确 host，不支持通配符/路径/修饰符；client 规则仍可单设备放行。
+	option sni_block '1'
+	option sni_block_file '/etc/netsanitizer/sni_block.txt'
+
+	# ECH 处置：dns-strip 清洗 HTTPS RR；block 阻断 ECH 握手；passthrough 放行
+	option ech_mode 'dns-strip'
+	# QUIC 处置：block 拒绝 UDP/443；mitm 终止 HTTP/3；sniff 旁路解析 Initial 的 SNI（不阻断）；passthrough 放行
+	option quic_mode 'block'
+	# HTTP/3 MITM 本机 UDP 监听端口（nft 把 LAN 侧 UDP 接管端口 redirect 到这里）
+	option quic_port '18443'
+	# 需要接管的 QUIC 目标端口集合；默认只接管 443。
+	# 不要把 8443 加进来：Agora 等 RTC/语音会走 UDP 8443，按端口劫持会打断语音。
+	option quic_ports '443'
+	# DNS 处置：observe 只告警；force 由内置 DNS 接管并剥离 HTTPS 记录的 ech 参数
+	option dns_mode 'observe'
+	# 1=在 DNS 层直接 NXDOMAIN 纯域名规则；只在 dns_mode=force 时生效
+	option dns_prefilter '0'
+	# 1=即使存在 617 条无域名锚点的路径例外也允许 DNS 阻断；可能误杀，默认关
+	option dns_prefilter_aggressive '0'
+	# 测试客户端列表（IP/MAC/主机名，空格分隔）。DNS 命中域名规则时对这些客户端
+	# 继续真实解析，由 HTTP 层记录 DNS→URL 对并真正阻断；默认空，不影响现网。
+	list dns_canary_clients ''
+	option dns_listen '127.0.0.1:15353'
+	# A/B 双实例时 B 的备用过滤 DNS；dnsmasq 同时挂两个上游，A 挂掉仍走 B。
+	option dns_listen_b '127.0.0.1:15354'
+	# 1=让 dnsmasq 通过 EDNS 65001 带上请求方 MAC，DNS 日志/最近拦截显示真实 LAN 主机；
+	# 只在 dns_mode=force 时生效，netsanitizerd 转发前会删除该 option。
+	option dns_add_mac '1'
+	option dns_upstream ''
+	# IPv6 DNS：1=启用 IPv6 上游服务器并缓存 AAAA 应答；0=AAAA 仍走 IPv4 上游解析。
+	option dns_ipv6 '1'
+	# IPv6 上游 DNS，可填多个（逗号/空格/分号分隔），支持 ip、[ip]:53、ip#53。
+	option dns_ipv6_servers '2400:3200::1,2402:4e00::,2606:4700:4700::1111'
+	# 1=缓存 AAAA 应答；0=AAAA 每次回源，不占缓存条目。
+	option dns_cache_ipv6 '1'
+	option doh_block '1'
+	option doh_hosts ''
+	# 浏览器没拿到 ECHConfig 时会发 GREASE ECH（结构合法但未加密 SNI），
+	# 这些站点按普通 TLS 解密，不能当真实 ECH 直通。逗号分隔，后缀匹配。
+	option ech_grease_sites ''
+
+	option strip_alt_svc '1'
+	option pinning_learn '1'
+	option pinning_threshold '3'
+	option passthrough_ttl '4h'
+	# 多实例共享的直通学习表；留空则各实例独立学习
+	option pinning_state '/etc/netsanitizer/learned.tsv'
+
+	# ===== 上游 TLS / 解密兼容 =====
+	# 回源 HTTP/2；源站 h2 不兼容时会自动降级 H1
+	option upstream_h2 '1'
+	# 客户端 H3 时尝试源站 H3；有代理但启用 upstream_ip_route 时仅国内直连 host 使用
+	option upstream_h3 '0'
+	# uTLS 回源的 HTTP/2 SETTINGS/窗口/伪头顺序近似 Chrome
+	option h2_fingerprint '1'
+	# 回源模拟 Chrome TLS ClientHello；http 代理会先 CONNECT 再握手
+	option upstream_utls '1'
+	# 签发叶证书前抓取上游证书元数据（CN/SAN/Organization/CRL/OCSP）
+	option upstream_cert '0'
+	option upstream_cert_ttl '24h'
+	option upstream_cert_timeout '300ms'
+	# 站点兼容性看门狗：TLS 失败/4xx/5xx/client_abort 超阈值后临时直通，到期恢复
+	option site_watchdog '1'
+	# 识别 Bitdefender/AdGuard 等商用 TLS 中间盒签发者，命中后按 host 自动直通
+	option upstream_mitm_detect '1'
+	# 上游 mTLS 客户端证书目录：host.pem（含证书+私钥）
+	option client_certs ''
+	option request_client_cert '0'
+	# 非 h2/http1.1 ALPN（DoT、私有 TLS 等）直接直通，避免解坏
+	option unknown_alpn_passthrough '1'
+	# auto=WebSocket H1 Upgrade 双向隧道；off=不特殊处理
+	option websocket_mode 'auto'
+
+	# ===== 内容管线 =====
+	option max_body_kb '2048'
+	option decode_br '1'
+	option decode_zstd '1'
+	option decode_base64 '1'
+	option inject_css '1'
+	option dom_clean '1'
+	# CSS 选择器命中的简单节点在 HTMLClean 阶段直接删除；复杂选择器自动跳过
+	option html_clean_css '1'
+	# ##+js(...) scriptlet 注入；站点脚本被影响时可设 0 临时关闭
+	option scriptlets '1'
+	# #%# 裸 JS 注入；默认关闭，开启前确认规则来源可信
+	option raw_scriptlets '0'
+	option max_generic_css_kb '1500'
+	option hls_filter '1'
+	# 直播清单跳过删分片；Live 删分片会导致播放卡住/重试
+	option hls_skip_live '1'
+	# HLS 自定义规则，多行；启动时同步到 /etc/netsanitizer/rules.d/99-hls-custom.txt
+	option hls_custom_rules ''
+	option hls_dump '0'
+	# 页面内规则助手：解密后的 HTML 注入 NetSanitizer 悬浮按钮，点选广告生成规则
+	option assistant '1'
+	option assistant_rules '/etc/netsanitizer/rules.d/99-assistant.txt'
+	option assistant_hotkey 'Alt+A'
+	# 第三方 Cookie 拦截：默认关闭，避免影响支付/登录跳转；allow 为逗号分隔白名单
+	option block_3p_cookies '0'
+	option block_3p_allow ''
+
+	# ===== 第二引擎（内容层 JSON 过滤） =====
+	option semantic '1'
+	option semantic_sites 'bilibili.com'
+	# 排除站点；即使 semantic_sites='*' 也优先跳过，适合网银/支付/管理后台
+	option semantic_exclude_sites ''
+	# 排除路径；支持前缀和 * 通配，适合 /api/config、/graphql 等配置接口。
+	# 默认排除播放/取流/heartbeat 路径，避免把正片清单当广告剪掉。
+	option semantic_exclude_paths '/x/player/,/x/playurl,/playurl,/play/,/video/,/vod/,/stream/,/manifest,/heartbeat'
+	option semantic_rules '/etc/netsanitizer/semantic.rules.json'
+	# shadow 只记录评分候选；enforce 按阈值删除
+	option semantic_mode 'shadow'
+	# conservative / standard / enhanced / aggressive：只调整启发评分门槛
+	option semantic_level 'standard'
+	option semantic_score '0.85'
+	# 按站点覆盖阈值，逗号分隔：bilibili.com=0.8,qznovelvod.com=0.7
+	option semantic_site_thresholds ''
+	# 按站点覆盖模式，逗号分隔：host=shadow/host2=enforce。
+	# 未列出的站点沿用 semantic_mode，可用于先给非 B 站站点降成 shadow 观察。
+	option semantic_site_modes ''
+	# 单个 JSON 响应体处理上限（KB）；越小越省 CPU，默认 512，Rust/Go 均不超过 512
+	option semantic_max_kb '512'
+	# 可选线性模型 JSON；留空使用内置权重
+	option semantic_model ''
+	# 记录离线训练样本；只写特征名，不写字段值/正文
+	option semantic_learn '0'
+	# 放 /etc 持久化，重启不丢；积累过大时手动清理即可
+	option semantic_samples '/etc/netsanitizer/semantic-samples.jsonl'
+
+	# 部署两维：架构（single/dual）+ 引擎（go/rust/both）。
+	# 实际运行形态由 init 折算，engine_mode 仅作旧配置兼容。
+	option arch_mode 'single'
+	option engine_choice 'go'
+	option engine_mode 'go'
+	option engine_bin '/usr/bin/netsanitizer-engine'
+	option engine_rules_dir '/etc/netsanitizer/rules.d'
+	# rust 模式所有 Go 实例共用一个 sidecar；init 先启动它，Go 只连 socket
+	option engine_socket '/tmp/netsanitizer-engine.sock'
+	# sidecar worker 数；留空按 CPU 核数，建议 2–4
+	option engine_workers ''
+	option engine_timeout_ms '500'
+	# rust 主模式单请求预算；超时立即回退 Go，避免把 TTFB 拖到几百毫秒
+	option engine_primary_timeout_ms '250'
+	option engine_start_timeout_ms '15000'
+	option engine_shadow_log '/tmp/netsanitizer-shadow.jsonl'
+	option engine_shadow_sample '1'
+
+	# ===== P0 独立流量观察引擎（只观察，不拦截） =====
+	# 独立进程 netsanitizer-flow 用 AF_PACKET 采集 br-lan 的流级特征，不改转发路径。
+	option flow_enabled '0'
+	option flow_bin '/usr/bin/netsanitizer-flow'
+	option flow_iface 'br-lan'
+	# 快照周期、TCP/UDP 空闲过期时间，Go duration 格式
+	option flow_interval '1s'
+	option flow_tcp_idle '3m'
+	option flow_udp_idle '30s'
+	option flow_max_flows '50000'
+	# latest.json 最多展示多少条（按字节降序）
+	option flow_max_output '2000'
+	option flow_out_dir '/tmp/netsanitizer-flow'
+
+	# ===== P1 DFI 流量行为引擎（独立进程，默认只观察/学习） =====
+	# 读 P0 的 latest.json/closed.jsonl，按 5 元组 + 包长/间隔/突发形状打分；不抓包。
+	option dfi_enabled '1'
+	option dfi_bin '/usr/bin/netsanitizer-dfi'
+	option dfi_out_dir '/tmp/netsanitizer-dfi'
+	option dfi_interval '1s'
+	option dfi_min_score '50'
+	option dfi_top '200'
+	option dfi_closed_interval '30s'
+	option dfi_status '/tmp/netsanitizer-dfi/status.json'
+	# learn = 只训练/打分；shadow = 记录 would-block 但不拦截；block = 强制拦截；
+	# auto = 先影子学习，holdout 达到及格线后自动切 block，持续不达标自动退回 shadow
+	option dfi_mode 'auto'
+	option dfi_model '/tmp/netsanitizer-dfi/model.json'
+	option dfi_block '/tmp/netsanitizer-dfi/block.json'
+	option dfi_shadow_log '/tmp/netsanitizer-dfi/shadow.jsonl'
+	option dfi_min_samples '300'
+	option dfi_min_positives '30'
+	option dfi_block_threshold '0.88'
+	option dfi_gbdt_model '/etc/netsanitizer/dfi-gbdt.json'
+	option dfi_gbdt_weight '0.3'
+	# URL 线性模型：DFI 从 context.jsonl 学习 host/path 词法，产出精确 URL 候选。
+	# shadow 只记录 would-block；enforce 才在 netsanitizerd 侧按 host+path 阻断。
+	option dfi_url_model_enabled '1'
+	option dfi_url_model '/tmp/netsanitizer-dfi/url-model.json'
+	option dfi_url_model_candidates '/tmp/netsanitizer-dfi/url-candidates.json'
+	option dfi_url_model_mode 'shadow'
+	option dfi_url_model_threshold '0.90'
+	option dfi_url_model_min_samples '200'
+	option dfi_url_model_min_positives '20'
+	option dfi_url_model_learn '1'
+	option dfi_security_bin '/usr/bin/netsanitizer-dfi-sec'
+	option dfi_security_out '/tmp/netsanitizer-dfi-security'
+	option dfi_learn_max '120'
+	# auto 模式及格线：holdout 样本数、precision、recall、accuracy；未达标不下发拦截
+	option dfi_auto_min_holdout '100'
+	option dfi_auto_min_precision '0.85'
+	option dfi_auto_min_recall '0.50'
+	option dfi_auto_min_accuracy '0.85'
+	# 视频广告流关联：同客户端 + 同端口/协议的短窗口流组，允许跨 CDN IP；
+	# 按体量差、突发下载、播放间隙和前后位置打分；默认只输出候选。
+	option dfi_assoc_window '60s'
+	option dfi_assoc_max '2000'
+	# 0 = 只观察；1 = 允许关联候选在 block 模式下按候选域名下发拦截。
+	option dfi_assoc_block '0'
+	# 跨 IP 关联默认只观察，单独开启后才允许参与拦截。
+	option dfi_assoc_cross_ip '0'
+	option dfi_assoc_min_score '80'
+	option block_events '/tmp/netsanitizer-block-events.jsonl'
+	option dns_map '/tmp/netsanitizer-dns-map.json'
+
+	# ===== media-tap 媒体旁路（shadow，默认关闭） =====
+	# 只把整段视频/HLS/DASH 清单写入 spool，由独立进程用 N100 VAAPI 低帧率采样；
+	# 结论写 JSONL 给 DFI 附加展示，不参与 block。确认 vainfo/ffmpeg 硬解后再开。
+	option media_tap_enabled '0'
+	option media_tap_bin '/usr/bin/netsanitizer-media-tap'
+	option media_tap_spool '/tmp/netsanitizer-media/candidates.jsonl'
+	option media_tap_out '/tmp/netsanitizer-media/verdicts.jsonl'
+	option media_tap_status '/tmp/netsanitizer-media/status.json'
+	option media_tap_chroot '/opt/alpine323'
+	option media_tap_ffmpeg '/usr/bin/ffmpeg'
+	option media_tap_device '/dev/dri/renderD128'
+	option media_tap_jobs '1'
+	option media_tap_fps '2'
+	option media_tap_seconds '4'
+	option media_tap_timeout '25s'
+	option media_fingerprint_db '/etc/netsanitizer/media-fingerprints.jsonl'
+	# 媒体前置预检：在转发清单/首段前读 HLS/DASH/FLV/MP4 容器，产出统一
+	# evidence 给 DFI 仲裁。默认开；MP4 只预检短容器，长正片仍流式直通。
+	option media_preflight_enabled '1'
+	option media_preflight_kb '64'
+	option media_preflight_video_mb '16'
+	# 媒体前置预检准入 host（只解密做预检，不是封禁名单）
+	option media_admit_hosts 'v*-reading-video*-a.qznovelvod.com,v*-reading-videocdn*.qznovelvod.com,v*-reading-ad.qznovelvod.com'
+	option media_evidence_path '/tmp/netsanitizer-media/verdicts.jsonl'
+	# quic_mode=sniff 时由 netsanitizer-flow 写出的 server IP -> SNI 映射，供 DFI 补主机名
+	option quic_sni_map '/tmp/netsanitizer-flow/quic-sni.json'
+
+	# ===== IPS Rust 侧车（公开 IP 情报 + 轻量行为封禁） =====
+	# 只做名单匹配/行为统计，实际丢包由独立 nft table 完成；默认 shadow。
+	# 公开名单只封目标 IP，异常行为才临时封源 IP；内网/允许列表永不封。
+	option ips_enabled '1'
+	option ips_mode 'shadow'
+	option ips_bin '/usr/bin/netsanitizer-ips'
+	option ips_list_urls 'https://fastly.jsdelivr.net/gh/firehol/blocklist-ipsets@master/firehol_level1.netset,https://fastly.jsdelivr.net/gh/stamparm/ipsum@master/ipsum.txt'
+	option ips_update_hours '12'
+	option ips_max_list_cidrs '200000'
+	option ips_allow_cidrs ''
+	option ips_ban_ttl '600'
+	option ips_max_bans '200'
+	option ips_conn_rate '300'
+	option ips_syn_rate '100'
+	option ips_port_scan_ports '40'
+	option ips_status '/tmp/netsanitizer-ips/status.json'
+	option ips_nft_table 'netsanitizer_ips'
+	option ips_event_socket '/tmp/netsanitizer-flow-events.sock'
+
+	# ===== YARA-X Rust 侧车（有界响应体内容检测） =====
+	# 只扫描已完整缓冲、类型/大小在界内的响应；默认 shadow，超时 fail-open。
+	# 规则目录只建议放自建核心规则和用户规则，不加载公共全量库。
+	option yara_enabled '0'
+	option yara_mode 'shadow'
+	option yara_bin '/usr/bin/netsanitizer-yara'
+	option yara_rules_dir '/etc/netsanitizer/yara'
+	option yara_max_kb '5120'
+	option yara_timeout_ms '150'
+	option yara_socket '/tmp/netsanitizer-yara.sock'
+	option yara_status '/tmp/netsanitizer-yara/status.json'
+
+	# 上游（回源）代理默认关闭：留空即所有回源直连源站。
+	# 开源版本不预置任何第三方或私有上游地址；需要时自行填写 upstream_proxy 并显式开启本开关。
+	option upstream_proxy_enable '0'
+	option upstream_proxy ''
+	# 按目标域名解析出的 IP 归属选择上游：国内 IP 直连，国外 IP 走 upstream_proxy。
+	# 仅在 upstream_proxy 非空时生效；DNS 失败、空结果或国内外混合 IP 一律按国外处理。
+	option upstream_ip_route '0'
+	# 中国大陆 IP 前缀列表（每行一个 CIDR，IPv4/IPv6 混合）。
+	option upstream_cn_file '/etc/netsanitizer/cn_ip.txt'
+	# 用 Chrome TLS 指纹回源；仅对直连源站生效，配置了 upstream_proxy 时自动退回标准 Transport。
+	option upstream_utls '0'
+	option fail_mode 'open'
+	option verbose '0'
+	option rules_update_interval '24h'
+	option rule_snapshot '/etc/netsanitizer/snapshots/rules.bin'
+
+config firewall 'firewall'
+	option enabled '1'
+	option redirect_ports '80 443 8443 2053 2083 2087 2096'
+	option block_quic '1'
+	option block_dot '1'
+	# DoT/DoQ 走 853/TCP+UDP，默认拒绝，避免 Android Private DNS 绕过 DNS 接管；
+	# 仅拦 forward，路由器自身的加密 DNS 上游不受影响，私网目标放行。
+	option block_dot '1'
+	option exclude_lan '1'
+
+# ===== 域名策略 =====
+# mode: decrypt / passthrough / block
+config domain 'example_finance'
+	option domain 'example-bank.com'
+	option mode 'passthrough'
+	option note '金融类，禁止解密'
+
+# ===== 客户端策略 =====
+# source 支持 MAC / IPv4 / CIDR / IPv6
+config client 'example_iot'
+	option source '192.168.1.50'
+	option mode 'passthrough'
+	option note '摄像头等 IoT 设备'
+
+# ===== 规则订阅 =====
+config source 'adguard_base'
+	option name 'AdGuard Base'
+	option type 'remote'
+	option url 'https://filters.adtidy.org/extension/ublock/filters/2.txt'
+	option refresh '24h'
+	option enabled '1'
+
+

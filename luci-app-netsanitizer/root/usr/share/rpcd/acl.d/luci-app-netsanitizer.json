@@ -1,0 +1,96 @@
+{
+	"luci-app-netsanitizer": {
+		"description": "netsanitizer service control and configuration",
+		"read": {
+			"ubus": {
+				"rc": [
+					"init"
+				],
+				"netsanitizer": [
+					"status",
+					"content_hits",
+					"dfi_status",
+					"guardstatus",
+					"cert",
+					"logs",
+					"listread",
+					"backups",
+					"backup_get",
+					"substats",
+					"subresult",
+					"reloadresult",
+					"probe",
+					"components",
+					"media_status",
+					"media_verdicts",
+					"ips_status",
+					"yara_status",
+					"yara_rules_list",
+					"yara_rule_get",
+					"security_status",
+					"security_actions",
+					"policylist",
+					"policyreplay",
+					"policyjudge",
+					"policyai_results",
+					"health",
+					"rulesaudit",
+					"rulespack",
+					"learned_status",
+					"doc_verified_status"
+				]
+			},
+			"uci": [
+				"netsanitizer",
+				"netsanitizer_guard"
+			]
+		},
+		"write": {
+			"ubus": {
+				"rc": [
+					"init"
+				],
+				"netsanitizer": [
+					"rotate",
+					"restore",
+					"listwrite",
+					"reload",
+					"reload_edge",
+					"backup",
+					"backup_del",
+					"subupdate",
+					"subconfig",
+					"statsdays",
+					"bypass",
+					"setmode",
+					"component_restart",
+					"policyaction",
+					"policyrule",
+					"policyai_recalc",
+					"rulesaudit_refresh",
+					"security_unban",
+					"security_action",
+					"yara_rule_check",
+					"yara_rule_save",
+					"yara_rule_delete",
+					"yara_rule_toggle",
+					"yara_rule_test",
+					"learned_clear",
+					"doc_verified_clear"
+				]
+			},
+			"uci": [
+				"netsanitizer",
+				"netsanitizer_guard"
+			],
+			"file": {
+				"/etc/netsanitizer/passthrough.list": [
+					"write"
+				],
+				"/etc/netsanitizer/decrypt.list": [
+					"write"
+				]
+			}
+		}
+	}
+}

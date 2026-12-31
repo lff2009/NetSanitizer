@@ -1,0 +1,275 @@
+#!/bin/sh
+# NetSanitizer 本机体检：组件完整性、规则包、DFI/C2/guard、核心进程、磁盘与内存。
+# 输出 /tmp/netsanitizer-health.json；30 秒内重复调用直接复用缓存。
+. /usr/share/libubox/jshn.sh
+
+CACHE=/tmp/netsanitizer-health.json
+NOW=$(date +%s)
+if [ -f "$CACHE" ]; then
+	age=$((NOW - $(stat -c %Y "$CACHE" 2>/dev/null || echo 0)))
+	[ "$age" -ge 0 ] && [ "$age" -lt 30 ] && { cat "$CACHE"; exit 0; }
+fi
+
+json_init
+json_add_string schema "netsanitizer-health-v1"
+json_add_string generated_at "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+json_add_string package_version "$(cat /etc/netsanitizer/version 2>/dev/null)"
+json_add_string build_commit "$(cat /etc/netsanitizer/build_commit 2>/dev/null)"
+json_add_array checks
+
+TOTAL=0
+PASS=0
+FAIL=0
+WARN=0
+
+add_check() {
+	name=$1
+	level=$2
+	detail=$3
+	TOTAL=$((TOTAL + 1))
+	case "$level" in
+		fail) FAIL=$((FAIL + 1)) ;;
+		warn) WARN=$((WARN + 1)) ;;
+		*) PASS=$((PASS + 1)) ;;
+	esac
+	json_add_object
+	json_add_string name "$name"
+	json_add_string level "$level"
+	json_add_boolean ok "$([ "$level" = "fail" ] && echo 0 || echo 1)"
+	json_add_string detail "$detail"
+	json_close_object
+}
+
+# 1. manifest
+MANIFEST=/etc/netsanitizer/manifest.json
+if [ -s "$MANIFEST" ]; then
+	add_check "部署清单" ok "manifest.json 存在"
+else
+	add_check "部署清单" fail "manifest.json 缺失，无法核对组件版本"
+fi
+
+# 2. 组件完整性：大小和 mtime 未变时信任 manifest，避免每 30 秒重复算大文件 md5。
+add_component_check() {
+	name=$1
+	path=$2
+	installed=0
+	[ -f "$path" ] && installed=1
+	manifest_md5=""
+	manifest_size=""
+	manifest_mtime=""
+	if [ -s "$MANIFEST" ]; then
+		manifest_md5=$(jsonfilter -i "$MANIFEST" -e "@.components[@.name=\"$name\"].md5" 2>/dev/null)
+		manifest_size=$(jsonfilter -i "$MANIFEST" -e "@.components[@.name=\"$name\"].size" 2>/dev/null)
+		manifest_mtime=$(jsonfilter -i "$MANIFEST" -e "@.components[@.name=\"$name\"].mtime" 2>/dev/null)
+	fi
+	# 磁盘上没有：清单登记过才算“真丢失”；清单里也没有，说明这个包本来就不带
+	# （ARM 包不带 Rust 侧车、从未做过双槽升级时没有 netsanitizerd-full.b）。
+	if [ "$installed" = "0" ]; then
+		[ -n "$manifest_md5" ] && add_check "组件 $name" fail "清单已登记但文件缺失"
+		return 0
+	fi
+	# 还没有清单（刚装完 / 手工部署）：只核对存在性，不判 md5。
+	[ -s "$MANIFEST" ] || return 0
+	size=$(wc -c < "$path" 2>/dev/null | tr -d ' ')
+	mtime=$(stat -c %Y "$path" 2>/dev/null)
+	case "$size" in ''|*[!0-9]*) size=0 ;; esac
+	case "$mtime" in ''|*[!0-9]*) mtime=0 ;; esac
+	if [ -n "$manifest_md5" ] && [ "$size" = "$manifest_size" ] && [ "$mtime" = "$manifest_mtime" ]; then
+		return 0
+	fi
+	current_md5=$(md5sum "$path" 2>/dev/null | cut -d' ' -f1)
+	if [ -z "$manifest_md5" ]; then
+		add_check "组件 $name" fail "存在但部署清单未登记"
+	elif [ "$current_md5" = "$manifest_md5" ]; then
+		return 0
+	else
+		add_check "组件 $name" fail "与部署清单 md5 不一致"
+	fi
+}
+
+add_component_check "netsanitizerd-full.a" "/usr/bin/netsanitizerd-full.a"
+add_component_check "netsanitizerd-full.b" "/usr/bin/netsanitizerd-full.b"
+add_component_check "netsanitizer-dfi" "/usr/bin/netsanitizer-dfi"
+add_component_check "netsanitizer-dfi-sec" "/usr/bin/netsanitizer-dfi-sec"
+add_component_check "netsanitizer-engine" "/usr/bin/netsanitizer-engine"
+add_component_check "netsanitizer-flow-rs" "/usr/bin/netsanitizer-flow-rs"
+add_component_check "netsanitizer-media-tap" "/usr/bin/netsanitizer-media-tap"
+add_component_check "netsanitizer-ips" "/usr/bin/netsanitizer-ips"
+add_component_check "netsanitizer-yara" "/usr/bin/netsanitizer-yara"
+add_component_check "netsanitizer-policy" "/usr/bin/netsanitizer-policy"
+add_component_check "netsanitizer-policy-ai" "/usr/bin/netsanitizer-policy-ai"
+add_component_check "netsanitizer-guard" "/usr/bin/netsanitizer-guard"
+
+# 3. 规则包
+META=/etc/netsanitizer/snapshots/rules.meta.json
+SNAP=/etc/netsanitizer/snapshots/rules.bin
+if [ -s "$SNAP" ] && [ -s "$META" ]; then
+	meta_gen=$(jsonfilter -i "$META" -e '@.generated_at' 2>/dev/null)
+	meta_ts=$(date -d "$meta_gen" +%s 2>/dev/null || echo 0)
+	stale=""
+	if [ "$meta_ts" -gt 0 ]; then
+		for f in /etc/netsanitizer/rules.d/*.txt /etc/netsanitizer/rules.d/*.list; do
+			[ -f "$f" ] || continue
+			base=$(basename "$f")
+			[ "$base" = "99-hostwild-regex.txt" ] && continue
+			mt=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+			[ "$mt" -gt "$meta_ts" ] && stale="$stale $base"
+		done
+	fi
+	if [ -n "$stale" ]; then
+		add_check "规则包" fail "源文件晚于快照：$stale"
+	else
+		add_check "规则包" ok "$(jsonfilter -i "$META" -e '@.counts.total_rules' 2>/dev/null) 条 · $(jsonfilter -i "$META" -e '@.ruleset_id' 2>/dev/null)"
+	fi
+else
+	add_check "规则包" fail "rules.bin 或 rules.meta.json 缺失"
+fi
+
+# 4. DFI 主引擎
+DFI=/tmp/netsanitizer-dfi/status.json
+if [ -s "$DFI" ]; then
+	dfi_age=$((NOW - $(stat -c %Y "$DFI" 2>/dev/null || echo 0)))
+	dfi_ready=$(jsonfilter -i "$DFI" -e '@.model_ready' 2>/dev/null)
+	dfi_gbdt=$(jsonfilter -i "$DFI" -e '@.gbdt_ready' 2>/dev/null)
+	if [ "$dfi_age" -gt 180 ]; then
+		add_check "DFI 主引擎" fail "状态已 ${dfi_age}s 未更新"
+	elif [ "$dfi_ready" != "true" ] && [ "$dfi_ready" != "1" ]; then
+		add_check "DFI 主引擎" fail "模型未 ready"
+	else
+		add_check "DFI 主引擎" ok "ready · GBDT=${dfi_gbdt:-false} · $(jsonfilter -i "$DFI" -e '@.version' 2>/dev/null)"
+	fi
+else
+	add_check "DFI 主引擎" fail "status.json 缺失"
+fi
+
+# 5. C2 安全侧车
+C2=/tmp/netsanitizer-security/c2-local.json
+[ -s "$C2" ] || C2=/tmp/netsanitizer-security/c2.json
+if [ -s "$C2" ]; then
+	c2_age=$((NOW - $(stat -c %Y "$C2" 2>/dev/null || echo 0)))
+	c2_run=$(jsonfilter -i "$C2" -e '@.running' 2>/dev/null)
+	if [ "$c2_age" -gt 180 ]; then
+		add_check "C2 安全侧车" fail "状态已 ${c2_age}s 未更新"
+	elif [ "$c2_run" != "true" ] && [ "$c2_run" != "1" ]; then
+		add_check "C2 安全侧车" fail "running=false"
+	else
+		add_check "C2 安全侧车" ok "alerts=$(jsonfilter -i "$C2" -e '@.alerts' 2>/dev/null) · bans=$(jsonfilter -i "$C2" -e '@.bans' 2>/dev/null)"
+	fi
+else
+	add_check "C2 安全侧车" fail "c2.json 缺失"
+fi
+
+# 6. 域名 guard
+GUARD=/tmp/netsanitizer-guard/status.json
+if [ -s "$GUARD" ]; then
+	g_age=$((NOW - $(stat -c %Y "$GUARD" 2>/dev/null || echo 0)))
+	g_err=$(jsonfilter -i "$GUARD" -e '@.nft_errors' 2>/dev/null)
+	if [ "$g_age" -gt 180 ]; then
+		add_check "域名 guard" fail "状态已 ${g_age}s 未更新"
+	elif [ "${g_err:-0}" != "0" ]; then
+		add_check "域名 guard" fail "nft_errors=${g_err}"
+	else
+		add_check "域名 guard" ok "mode=$(jsonfilter -i "$GUARD" -e '@.mode' 2>/dev/null) · flows=$(jsonfilter -i "$GUARD" -e '@.flows' 2>/dev/null)"
+	fi
+else
+	add_check "域名 guard" fail "status.json 缺失"
+fi
+
+# 7. 核心进程（按配置判断是否应该运行）
+# 内核 comm 只有 15 字符，netsanitizer-media-tap 会被截成 netsanitizer-media-ta，
+# pidof 会永远匹配不到；这里补一次按 cmdline 前缀匹配。
+# netsanitizer-html 是主程序按需拉起的轻量助手，不是常驻进程，不列入必检。
+proc_found() {
+	pidof "$1" >/dev/null 2>&1 && return 0
+	pgrep -f "/usr/bin/$1([[:space:]]|\$)" >/dev/null 2>&1 && return 0
+	return 1
+}
+proc_missing=""
+proc_detail=""
+proc_fail=0
+# need_proc <进程名> <开关> <二进制路径>
+need_proc() {
+	name=$1
+	flag=$2
+	bin=$3
+	case "$flag" in
+		0) return 0 ;;
+	esac
+	if [ -n "$bin" ] && [ ! -x "$bin" ]; then
+		proc_missing="$proc_missing $name(缺二进制)"
+		proc_fail=1
+		return 0
+	fi
+	if proc_found "$name"; then
+		proc_detail="$proc_detail $name"
+	else
+		proc_missing="$proc_missing $name"
+		proc_fail=1
+	fi
+}
+# Rust 侧车只在引擎选择含 Rust 时才要求运行（纯 Go 架构/包不应因此判失败）
+ec=$(uci -q get netsanitizer.main.engine_choice 2>/dev/null)
+if [ -z "$ec" ]; then
+	case "$(uci -q get netsanitizer.main.engine_mode 2>/dev/null)" in
+		go|'') ec=go ;;
+		*) ec=both ;;
+	esac
+fi
+rust_on=1
+[ "$ec" = "go" ] && rust_on=0
+need_proc "netsanitizer-engine" "$rust_on" /usr/bin/netsanitizer-engine
+need_proc "netsanitizer-flow-rs" "$(uci -q get netsanitizer.main.flow_enabled 2>/dev/null)" /usr/bin/netsanitizer-flow-rs
+need_proc "netsanitizer-dfi" "$(uci -q get netsanitizer.main.dfi_enabled 2>/dev/null)" /usr/bin/netsanitizer-dfi
+need_proc "netsanitizer-dfi-sec" "$(uci -q get netsanitizer.main.dfi_enabled 2>/dev/null)" /usr/bin/netsanitizer-dfi-sec
+need_proc "netsanitizer-media-tap" "$(uci -q get netsanitizer.main.media_tap_enabled 2>/dev/null)" /usr/bin/netsanitizer-media-tap
+need_proc "netsanitizer-ips" "$(uci -q get netsanitizer.main.ips_enabled 2>/dev/null)" /usr/bin/netsanitizer-ips
+need_proc "netsanitizer-yara" "$(uci -q get netsanitizer.main.yara_enabled 2>/dev/null)" /usr/bin/netsanitizer-yara
+if [ "$proc_fail" = "0" ]; then
+	add_check "核心进程" ok "${proc_detail# }"
+else
+	add_check "核心进程" fail "缺少进程：${proc_missing# }"
+fi
+
+# 8. 磁盘/内存/日志
+root_avail=$(df -k / 2>/dev/null | awk 'NR==2{print $4}')
+case "$root_avail" in ''|*[!0-9]*) root_avail=0 ;; esac
+if [ "$root_avail" -lt 256000 ]; then
+	add_check "根分区空间" fail "剩余 $((root_avail/1024))MB"
+elif [ "$root_avail" -lt 512000 ]; then
+	add_check "根分区空间" warn "剩余 $((root_avail/1024))MB，建议清理"
+else
+	add_check "根分区空间" ok "剩余 $((root_avail/1024))MB"
+fi
+
+mem_avail=$(awk '/MemAvailable/{print $2}' /proc/meminfo 2>/dev/null)
+case "$mem_avail" in ''|*[!0-9]*) mem_avail=0 ;; esac
+if [ "$mem_avail" -lt 300000 ]; then
+	add_check "可用内存" fail "仅 $((mem_avail/1024))MB"
+elif [ "$mem_avail" -lt 512000 ]; then
+	add_check "可用内存" warn "仅 $((mem_avail/1024))MB"
+else
+	add_check "可用内存" ok "$((mem_avail/1024))MB"
+fi
+
+log_size=$(wc -c < /var/log/netsanitizer.log 2>/dev/null | tr -d ' ')
+case "$log_size" in ''|*[!0-9]*) log_size=0 ;; esac
+if [ "$log_size" -gt 52428800 ]; then
+	add_check "主日志体积" warn "$((log_size/1024/1024))MB"
+else
+	add_check "主日志体积" ok "$((log_size/1024/1024))MB"
+fi
+
+json_close_array
+json_add_int checks_total "$TOTAL"
+json_add_int checks_pass "$PASS"
+json_add_int checks_warn "$WARN"
+json_add_int checks_fail "$FAIL"
+json_add_boolean ok "$([ "$FAIL" -eq 0 ] && echo 1 || echo 0)"
+json_dump > "$CACHE.tmp" 2>/dev/null || {
+	rm -f "$CACHE.tmp"
+	exit 1
+}
+mv "$CACHE.tmp" "$CACHE"
+chmod 644 "$CACHE"
+cat "$CACHE"
+[ "$FAIL" -eq 0 ]

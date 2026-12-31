@@ -1,0 +1,32 @@
+# netsanitizer-guard nftables 执行面骨架
+#
+# enforce 阶段由 `netsanitizer-guard run --mode enforce` 写入元素；
+# shadow 阶段不会加载此表，也不写任何元素。
+# 必须在 Go tproxy 的 prerouting 重定向之前命中（priority -160），
+# 否则连接已经被重定向到 18080/18081，看不到原始目的地址。
+#
+# 设计选择：按“五元组”阻断单条连接，而不是按目的 IP 整段阻断。
+# 这样可以避免同一个 CDN IP 上的正常站点被误伤。集合 key 为：
+#   client_ip . client_port . server_ip . server_port
+#
+# 元素由 netsanitizer-guard enforce 模式动态写入，默认 15s 超时；无元素时该表不做任何事。
+#
+# 手动添加示例：
+#   nft add element inet netsanitizer_guard block_flow \
+#     '{ 192.168.10.20 . 54321 . 1.2.3.4 . 443 timeout 60s }'
+#
+# 只允许在 guard shadow 日志确认低误报后手动 nft -f 加载。
+
+table inet netsanitizer_guard {
+    set block_flow {
+        type ipv4_addr . inet_service . ipv4_addr . inet_service
+        flags timeout
+        timeout 15s
+    }
+
+    chain prerouting {
+        type filter hook prerouting priority -160; policy accept;
+
+        ip saddr . tcp sport . ip daddr . tcp dport @block_flow reject with tcp reset
+    }
+}

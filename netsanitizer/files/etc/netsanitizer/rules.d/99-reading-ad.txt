@@ -1,0 +1,2 @@
+# 红果/番茄 reading-ad 主机族通用 URL 兜底（手动维护，避免被 99-hostwild-regex 自动重写覆盖）
+/^https?:\/\/v[0-9]+(?:-[a-z0-9_-]+)*-reading-ad\.qznovelvod\.com(?::[0-9]+)?(?:[\/?#]|$)/

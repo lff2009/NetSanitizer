@@ -1,0 +1,17 @@
+! NetSanitizer 内置规则：阻断常见 DoH 端点，迫使浏览器/应用回落到系统 DNS。
+! 系统 DNS 已由 NetSanitizer 接管并剥离 HTTPS 记录里的 ech，回落后的握手可被正常解密。
+! 如某个应用必须用它自己的 DoH，可删除对应一行后重新加载规则。
+||dns.google^
+||dns.google.com^
+||cloudflare-dns.com^
+||mozilla.cloudflare-dns.com^
+||dns.quad9.net^
+||doh.pub^
+||doh.360.cn^
+||dns.alidns.com^
+||doh.aliyun.com^
+||doh.tencent.com^
+||dns.tencent.com^
+||public.dns.tencent.com^
+||doh.opendns.com^
+||dns.nextdns.io^

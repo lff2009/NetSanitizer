@@ -1,0 +1,42 @@
+! NetSanitizer 补充覆盖：日志中确认漏网、且不属于页面功能资源的追踪/广告域名
+||analytics.tiktok.com^
+||tos-d-x-lf.douyin.com^
+||analytics.map.qq.com^
+||sp1.baidu.com^
+||ug.baidu.com^
+! 2026-12-20 链路审计补漏：B站广告计费接口、广告SDK/追踪域名
+||cm.bilibili.com^
+||c.adsmo.net^
+||irt.azhao.com^
+||sax.sina.com.cn^
+! 2026-12-21 B站首页三连推广卡：数据在压缩 JS state 里，语义层读不了，
+! 这里按广告落地页特征直接隐藏整张卡。
+bilibili.com##.bili-feed-card:has(a[href*="ad_platform_id="])
+bilibili.com##.bili-feed-card:has(a[href*="ad_source="])
+bilibili.com##.bili-feed-card:has(a[href*="creative_id="][href*="track_id="])
+! 2026-12-21 红果/番茄功能域名误杀：mssdk 是字节风控/网络 SDK，不是广告。
+! 被 60-adguard_spyware 当 spyware 拦掉后，红果表现为第一个视频能播、后续全部打不开。
+@@||mssdk.bytedance.com^
+@@||mssdk.bytedance.com^$sni
+@@||mssdk-bu.bytedance.com^
+@@||mssdk-bu.bytedance.com^$sni
+@@||mssdk.zijieapi.com^
+@@||mssdk.zijieapi.com^$sni
+@@||mssdk.volces.com^
+@@||mssdk.volces.com^$sni
+! 2026-12-21 豆包桌面客户端功能域名：passthrough 只表示不解密，不会自动放行
+! 订阅里的跟踪规则，这里补显式放行，避免客户端心跳/HTTP DNS 被 SNI 拦掉。
+@@||opt.doubao.com^
+@@||opt.doubao.com^$sni
+@@||dig.bdurl.net^
+@@||dig.bdurl.net^$sni
+! 2026-12-21 OOPZ 语音误杀：gateway-n1.oopz.cn 的 URL 里带 /advertisement/ 段，
+! 被通用路径规则命中导致语音网关连不上；Agora RTC 上报域名也被订阅误杀。
+@@||oopz.cn^
+@@||oopz.cn^$sni
+@@||agora.io^
+@@||agora.io^$sni
+@@||agoraio.cn^
+@@||agoraio.cn^$sni
+@@||sd-rtn.com^
+@@||sd-rtn.com^$sni

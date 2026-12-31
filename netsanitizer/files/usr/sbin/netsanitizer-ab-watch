@@ -1,0 +1,38 @@
+#!/bin/sh
+# NetSanitizer A/B 自动回滚守护：读取实例 0 合并状态里的 ab_rollback 字段。
+# 只有新槽在足够流量下错误率显著高于旧槽时才触发；触发后把旧槽二进制
+# 覆盖到新槽并重启，保持 /usr/bin/netsanitizerd-full 指向原槽不变。
+set -u
+
+STATUS=/tmp/netsanitizer-ab-0.status
+LOG=/var/log/netsanitizer.log
+A=/usr/bin/netsanitizerd-full.a
+B=/usr/bin/netsanitizerd-full.b
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') [ab-watch] $*" >> "$LOG"; }
+
+log "started"
+while :; do
+	sleep 15
+	[ -f "$STATUS" ] || continue
+	grep -q '"ab_rollback"' "$STATUS" 2>/dev/null || continue
+	SLOT=$(grep -o '"ab_rollback":"[ab]"' "$STATUS" 2>/dev/null | head -n1 | cut -d'"' -f4)
+	[ -n "$SLOT" ] || continue
+
+	if [ "$SLOT" = "a" ]; then
+		SRC="$B"; DST="$A"
+	else
+		SRC="$A"; DST="$B"
+	fi
+	[ -x "$SRC" ] || { log "rollback source missing: $SRC"; continue; }
+	log "auto rollback new slot $SLOT from $SRC"
+	TMP="$DST.abwatch.$$"
+	cp -f "$SRC" "$TMP" || { log "copy failed"; continue; }
+	chmod 755 "$TMP"
+	mv -f "$TMP" "$DST" || { log "replace failed"; continue; }
+	date '+%Y-%m-%d %H:%M:%S' > /tmp/netsanitizer-ab-rolled-back
+	echo "$SLOT" >> /tmp/netsanitizer-ab-rolled-back
+	/etc/init.d/netsanitizer restart >/dev/null 2>&1
+	# restart 会杀掉本进程；这里再兜底一次退出，避免测试环境不杀进程时重复回滚。
+	exit 0
+done

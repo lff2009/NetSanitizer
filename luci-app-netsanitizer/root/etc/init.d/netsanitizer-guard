@@ -1,0 +1,107 @@
+#!/bin/sh /etc/rc.common
+
+START=100
+STOP=10
+USE_PROCD=1
+
+BIN=/usr/bin/netsanitizer-guard
+NFT=/usr/sbin/nft
+NFT_FILE=/usr/share/netsanitizer-guard/netsanitizer-guard.nft
+LOG=/var/log/netsanitizer-guard.log
+INIT_LOG=/var/log/netsanitizer-guard-init.log
+
+log() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') [guard-init] $*" >> "$INIT_LOG"
+}
+
+load_nft() {
+	# 上一次异常退出可能留下带元素的表；先删再装，避免旧元素继续阻断。
+	"$NFT" delete table inet "$1" 2>/dev/null
+	if ! "$NFT" -c -f "$NFT_FILE" >>"$INIT_LOG" 2>&1; then
+		log "nft syntax check failed: $NFT_FILE"
+		return 1
+	fi
+	if ! "$NFT" -f "$NFT_FILE" >>"$INIT_LOG" 2>&1; then
+		log "nft load failed: $NFT_FILE"
+		return 1
+	fi
+	log "nft table inet $1 loaded"
+	return 0
+}
+
+start_service() {
+	config_load netsanitizer_guard
+
+	local enabled mode iface rules_dir feed logfile status table set timeout
+	config_get_bool enabled main enabled 0
+	[ "$enabled" = "1" ] || {
+		log "disabled by uci"
+		return 0
+	}
+
+	config_get mode main mode 'shadow'
+	config_get iface main iface 'br-lan'
+	config_get rules_dir main rules_dir '/etc/netsanitizer/rules.d'
+	config_get feed main feed '/tmp/netsanitizer-guard/domains.txt'
+	config_get logfile main log '/tmp/netsanitizer-guard/guard.jsonl'
+	config_get status main status '/tmp/netsanitizer-guard/status.json'
+	config_get table main nft_table 'netsanitizer_guard'
+	config_get set main nft_set 'block_flow'
+	config_get timeout main nft_timeout '15'
+
+	[ -x "$BIN" ] || {
+		log "missing $BIN"
+		return 1
+	}
+	mkdir -p "$(dirname "$feed")" "$(dirname "$logfile")" "$(dirname "$status")"
+
+	# 每次启动重建 feed，保证规则订阅更新后 guard 不会继续使用旧域名集。
+	if ! "$BIN" export --rules "$rules_dir" --out "$feed" >>"$INIT_LOG" 2>&1; then
+		log "domain export failed"
+		return 1
+	fi
+	log "feed rebuilt: $feed"
+
+	case "$mode" in
+		enforce)
+			if ! load_nft "$table"; then
+				log "enforce requested but nft table is not usable"
+				return 1
+			fi
+			;;
+		*)
+			# shadow 不装载执行面；同时清掉上次 enforce 可能留下的旧表。
+			"$NFT" delete table inet "$table" 2>/dev/null
+			;;
+	esac
+
+	procd_open_instance
+	procd_set_param command /bin/sh -c "exec '$BIN' run --feed '$feed' --mode '$mode' --iface '$iface' --log '$logfile' --status '$status' --nft-table '$table' --nft-set '$set' --nft-timeout '$timeout' >>'$LOG' 2>&1"
+	procd_set_param respawn 3600 5 5
+	procd_set_param term_timeout 5
+	procd_set_param limits nofile="4096 4096"
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+
+	log "started mode=$mode iface=$iface"
+}
+
+stop_service() {
+	config_load netsanitizer_guard
+	local table
+	config_get table main nft_table 'netsanitizer_guard'
+	# kill switch：进程停止时立即删除整个表，已排队的五元组不会继续阻断。
+	"$NFT" delete table inet "$table" 2>/dev/null
+	rm -f /tmp/netsanitizer-guard/status.json
+	log "stopped"
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "netsanitizer_guard"
+}

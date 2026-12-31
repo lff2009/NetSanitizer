@@ -1,0 +1,152 @@
+# NetSanitizer
+
+OpenWrt 路由器级网络净化插件：DNS 清洗 + TLS 边缘过滤 + 页面（DOM）净化 + 内容层语义过滤 + DFI 流量识别 + IPS/YARA 安全侧车，配 LuCI 中文管理界面，网页与 App 双端去广告。
+
+- 适用平台：**OpenWrt**（x86_64 / aarch64 / armv7 均可从源码构建；本仓库附带 x86_64 安装包）
+- 包结构：Go 主程序 `netsanitizerd` + Rust 边缘 `netsanitizer-edge`（含 HTML/DFI/IPS/YARA 侧车）+ LuCI 插件 `luci-app-netsanitizer`
+- 许可证：**MIT**（见 [LICENSE](LICENSE)，第三方组件见 [NOTICE](NOTICE)）
+
+## 能力概览
+
+| 层 | 做的事 |
+| --- | --- |
+| DNS | HTTPS/SVCB 记录清洗、DoT/DoQ 拦截、域名指纹阻断、仅 DNS 域名单（十几万条）前置命中；指定域名**多上游并发校验 + DoH 终裁**，专治抢答污染 |
+| 网络边缘 | nftables/TPROXY 接管，SNI 与域名规则匹配，H3(QUIC) 与 TCP 双栈，规则快照 + 热加载，多进程多实例（SO_REUSEPORT） |
+| TLS/HTTP | 按域名策略解密或直通，HTTP/1.1、HTTP/2、HTTP/3 回源，压缩容器解包，上游代理与按 IP 族回退 |
+| 页面净化 | 服务端 HTML 语义剪枝：能删就物理删 DOM 节点，删了会带走正文才退化为 CSS 隐藏；SSR 水合页按保护规则跳过 |
+| 内容层 | JSON 语义过滤（B 站等接口）、跟踪参数剥离（utm/gclid 等）、DNT/Sec-GPC、Referer 精简、元素隐藏 |
+| 流量识别 | DFI 流特征 + 模型打分（shadow / enforce 两档），可疑流进候选清单，不自动封禁 |
+| 安全 | IPS 情报封禁（firehol/ipsum 等公共源）、YARA-X 有界内容检测（异步、超时放行）、钓鱼与银狐评分 |
+| 控制面 | LuCI：概览、设置、订阅、证书、解密策略、策略候选、诊断、日志、YARA 规则；rpcd 提供 ubus 状态 |
+
+设计原则：**默认放行优先**（`fail_mode=open`），IPS/YARA 默认 shadow，引擎异常时不断网；规则与策略以“能删就删、误删优先规避”为准。
+
+## 架构
+
+```
+客户端 ──► nftables TPROXY ──► netsanitizer-edge (TCP 28080 / UDP 28443 H3)
+                                  │  规则快照 / 页面净化 / DFI 打分 / 媒体策略
+                                  ├─► netsanitizerd (18080)  高级内容动作、pageguard、cross 账本
+                                  ├─► netsanitizer-html      页面（DOM）净化侧车
+                                  ├─► netsanitizer-dfi       DFI 打分侧车
+                                  ├─► netsanitizer-ips       情报封禁（nftables set）
+                                  └─► netsanitizer-yara      有界响应体内容检测（异步、超时放行）
+DNS 53 ──► netsanitizer-edge --dns (15355) ──► 上游 DNS（清洗 HTTPS/SVCB、指纹阻断）
+```
+
+- `arch_mode=dual` 时 Go 为主控、Rust 为流量边缘（`edge_owner=rust`），Rust 异常时 Go 接管（热备）。
+- 多实例：Rust 多进程 + SO_REUSEPORT 分片，rpcd 聚合状态（累计计数器相加、P95 按样本合并）。
+
+## 目录
+
+```
+netsanitizer/                 OpenWrt 主程序包（Go + 运行时数据 + init.d）
+  Makefile
+  files/etc/config/netsanitizer     UCI 默认配置
+  files/etc/init.d/netsanitizer     procd 启动脚本（nft/TPROXY/多实例/边缘切换）
+  files/etc/netsanitizer/           规则、YARA、模型、清单、指纹等默认数据
+  files/usr/bin/                    运行时二进制与维护脚本
+  src/                              Go 源码（cmd/ + internal/）
+luci-app-netsanitizer/        LuCI 前端与 rpcd 后端
+  htdocs/luci-static/resources/view/netsanitizer/
+  root/usr/libexec/rpcd/netsanitizer
+  root/usr/share/luci/menu.d/ · root/usr/share/rpcd/acl.d/
+rust/                         Rust 引擎（crate netsanitizer-engine）
+  src/                        edge_proxy / edge_dns / network / pageguard / dfi / ips / yara / htmlclean …
+third_party/                  Go 依赖源码（离线构建用，go.mod 里 replace 指向这里）
+docs/                         架构与构建说明
+tools/make-ipk.py             .ipk 组装脚本
+tools/make-apk.py             .ipk → apk 转换脚本（同一棵树、同一份元数据）
+dist/                         x86_64 安装包（ipk + apk）与校验值
+```
+
+## DNS 防污染（并发校验 host 列表）
+
+设置页「DNS」分页提供 `dns_race_hosts`：名单内域名同时向所有上游并发查询，谁的答案可信用谁，而不是“谁先答就信谁”——污染答案往往就是最快的那个。
+
+判定顺序：并发收票 → 地址合法性校验（私有/回环/保留/Teredo/6to4 直接判废）→ 两票一致提前采用 → **DoH 可信通道终裁**（明文票与加密票不一致时以 DoH 为准）→ 全票判废则返回 SERVFAIL，绝不把污染地址交给客户端。
+
+实测（国内网络）：`gist.github.com` 的 A 记录被明文上游一致答成 `203.98.7.65`、AAAA 被多上游一致答成 `2001::1`，DoH 终裁纠正为 `20.247.166.64`；`github.com` 首页经插件代理打开由 17–19s 降到 1.1s（同时修复了 20s 等响应头超时被误判成拨号失败、跳过 h2→h1 降级重试的问题，现超时上限 30s 可配）。
+
+## 安装（x86_64 安装包）
+
+仓库内 `dist/` 同时提供两种包格式，内容完全一致（apk 由 ipk 的文件树和元数据直接转换，见 `tools/make-apk.py`）：
+
+| 格式 | 文件 | 适用 |
+| --- | --- | --- |
+| ipk | `dist/netsanitizer_1.0.1-r223_x86_64.ipk` | opkg 系（OpenWrt 24.10 及更早、iStoreOS 等） |
+| apk | `dist/netsanitizer-1.0.1-r223.apk` | apk 系（apk-tools 2.x 的 OpenWrt / Alpine 分支） |
+
+```sh
+# ipk（opkg）
+opkg install netsanitizer_1.0.1-r223_x86_64.ipk
+/etc/init.d/netsanitizer start
+```
+
+```sh
+# apk（apk-tools）。包未签名，需要 --allow-untrusted；也可用 apk 的 key 自行签名后再装
+apk add --allow-untrusted ./netsanitizer-1.0.1-r223.apk
+/etc/init.d/netsanitizer start
+```
+
+- 升级同名包即可，`/etc/config` 与 `/etc/netsanitizer` 下的配置不会被覆盖。
+
+- 安装后到 LuCI「服务 → NetSanitizer」启用；默认不接管流量，需要显式开启。
+- 依赖：`nftables-json`、`ip-full`、`kmod-nft-tproxy`、`ca-bundle`、`openssl-util`、`zoneinfo-core`。
+- 校验：`dist/*.sha256`（ipk 与 apk 各一份）。
+- GitHub Releases 页同样挂了这两个包，方便直接下载。
+
+## 从源码构建
+
+Go（主程序）：
+
+```sh
+cd netsanitizer/src
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o netsanitizerd ./cmd/netsanitizerd
+```
+
+Rust（边缘与侧车，musl 静态）：
+
+```sh
+cd rust
+cargo build --release --target x86_64-unknown-linux-musl \
+  --bin netsanitizer-edge --bin netsanitizer-engine --bin netsanitizer-html \
+  --bin netsanitizer-dfi --bin netsanitizer-ips --bin netsanitizer-yara --bin netsanitizer-guard
+```
+
+打包成 `.ipk`（无需 OpenWrt SDK，仓库内脚本直接组装）：
+
+```sh
+python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r223
+```
+
+也可用 OpenWrt SDK 走 `netsanitizer/Makefile`（`make package/netsanitizer/compile V=s`）与 `luci-app-netsanitizer/Makefile`。
+
+细节见 [docs/BUILD.md](docs/BUILD.md)，架构细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+## 默认配置（开源默认值）
+
+| 项 | 默认 | 说明 |
+| --- | --- | --- |
+| `upstream_proxy` | 空 | 回源代理地址。开源默认不预置任何第三方或私有上游地址，留空即全部直连源站。 |
+| `upstream_proxy_enable` | `0` | 上游代理总开关，默认关闭。 |
+| `upstream_ip_route` | `0` | 按目标 IP 归属分流（国内直连 / 国外走代理），仅在代理开启且地址非空时生效。 |
+| `dns_upstream` | 空 | 自定义上游 DNS，留空由系统 resolv.conf 决定。 |
+| `rule_sub_*` | 仅公共源 | 默认只带公共过滤列表（如 AdGuard 官方列表、firehol/ipsum 情报源），不含任何私人服务器。 |
+| `ips_enabled` / `yara_enabled` | `1` / `0` | IPS 默认开（shadow 记录），YARA 默认关。 |
+| `dns_race_hosts` | 空 | 并发校验的域名名单（每行一个，支持后缀匹配）。留空即关闭，非名单域名走原查询路径、无额外延迟。 |
+| `dns_race_validate` | `1` | 丢弃含私有/回环/保留/隧道地址（含 Teredo `2001::/32`、6to4）或被拨号证伪的应答。 |
+| `dns_race_window` | `900` | 等票窗口（毫秒），两票一致立即返回。 |
+| `dns_race_doh` | `https://dns.alidns.com/dns-query,https://doh.pub/dns-query` | 可信校验通道，终裁用；留空则只按明文票数决定。 |
+
+## 安全与隐私
+
+- 解密只在本机完成，证书与密钥只落在设备 `/etc/netsanitizer/`，仓库不含任何证书、私钥、CA。
+- 默认 `fail_mode=open`，引擎异常时放行而不是断网。
+- IPS / YARA 默认 shadow，确认误报后再切 enforce。
+- 仓库内所有外部地址都是使用者自己填的，不含作者服务器、内网地址与账号信息。
+
+## 版本
+
+- 当前基线：**1.0.1-r223**（Go 主程序与 Rust 边缘同版本号，x86_64 安装包见 `dist/`）
+- 包名、配置路径、二进制名统一使用 `netsanitizer` 前缀，不再保留旧名。

@@ -1,0 +1,65 @@
+#!/bin/sh /etc/rc.common
+# netsanitizer-edge-supervisor：双边缘健康守卫（双向）。
+# - 双架构（arch_mode=dual）下常驻：Rust 边缘接管时守 Rust，Go 接管时守 Go，
+#   所以“切过去了”之后仍然有人看着，不会出现两边都挂、无人兜底的真空。
+# - Rust 连续失败 fail_threshold 次且 Go 健康 → netsanitizer-edge-apply go（故障接管）。
+# - Go 连续失败，或切换后自检不过且 Rust 健康 → 切回 Rust。
+# - edge_auto_recover=1 时，Rust 恢复并连续健康 recover_threshold 次后自动切回。
+START=96
+STOP=9
+USE_PROCD=1
+
+start_service() {
+	local eport h3 dns dnsport gport gh3 gdns gdnsport fmt rec interval arch active
+	config_load netsanitizer
+	config_get arch main arch_mode ''
+	# 单架构没有第二个边缘可切，守卫无意义；只在双架构下常驻。
+	if [ "$arch" != "dual" ]; then
+		logger -t netsanitizer-edge-supervisor "arch_mode=$arch, single arch has no standby; skip"
+		return 0
+	fi
+	active=$(cat /tmp/netsanitizer-edge-active 2>/dev/null)
+	case "$active" in go|rust) ;; *) active=rust ;; esac
+	config_get eport main rust_edge_port '28080'
+	config_get h3 main rust_edge_h3_port '28443'
+	config_get dns main dns_listen_edge '127.0.0.1:15355'
+	config_get gport main listen '[::]:18080'
+	config_get gh3 main quic_port '18443'
+	config_get gdns main dns_listen '127.0.0.1:15353'
+	config_get fmt main edge_supervisor_interval '3'
+	config_get_bool rec main edge_auto_recover 0
+
+	case "$eport" in ''|*[!0-9]*) eport=28080 ;; esac
+	case "$h3" in ''|*[!0-9]*) h3=28443 ;; esac
+	case "$fmt" in ''|*[!0-9]*) fmt=3 ;; esac
+	[ "$fmt" -lt 1 ] && fmt=1
+	[ "$fmt" -gt 30 ] && fmt=30
+	dnsport=${dns##*:}
+	case "$dnsport" in ''|*[!0-9]*) dnsport=15355 ;; esac
+	gport=${gport##*:}
+	case "$gport" in ''|*[!0-9]*) gport=18080 ;; esac
+	case "$gh3" in ''|*[!0-9]*) gh3=18443 ;; esac
+	gdnsport=${gdns##*:}
+	case "$gdnsport" in ''|*[!0-9]*) gdnsport=15353 ;; esac
+
+	# 健康判定：端口可连 + 状态文件 15s 内更新过 + DNS 探针能答。
+	# 只 ping 端口会把“进程活着但规则线程卡死”当成健康，永远不会切换。
+	args="--rust-health 127.0.0.1:$eport --go-health 127.0.0.1:$gport \
+--rust-tcp $eport --rust-h3 $h3 --rust-dns $dnsport \
+--go-tcp $gport --go-h3 $gh3 --go-dns $gdnsport \
+--rust-status /tmp/netsanitizer-$eport.status --go-status /tmp/netsanitizer-$gport.status \
+--stale-secs 15 --probe-domain www.baidu.com \
+--probe-blocked pagead2.googlesyndication.com --probe-allowed www.baidu.com \
+--switch-cmd /usr/bin/netsanitizer-edge-apply --interval $fmt \
+--fail-threshold 3 --recover-threshold 6 --initial $active \
+--status /tmp/netsanitizer-edge-supervisor.json"
+	[ "$rec" = "1" ] && args="$args --auto-recover"
+
+	procd_open_instance
+	procd_set_param command /usr/bin/netsanitizer-edge-supervisor $args
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+	logger -t netsanitizer-edge-supervisor "started: active=$active rust=$eport go=$gport auto_recover=$rec interval=${fmt}s"
+}

@@ -1,0 +1,12 @@
+[
+  {
+    "_comment": "站点特例：红果/番茄把插播广告开关置为关闭（内置通用规则已覆盖字段族，这里只保留这一条站点开关）",
+    "site": "fqnovel.com",
+    "match": {
+      "disable_insert_ad": false
+    },
+    "set": {
+      "disable_insert_ad": true
+    }
+  }
+]

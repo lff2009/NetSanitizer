@@ -1,0 +1,39 @@
+#!/bin/sh
+# NetSanitizer: LAN(v6 ULA) -> WAN(v6) 的 NAT66 需要一条不受源地址限制的默认路由。
+# OpenWrt 在 wan6 只有 SLAAC 地址、没有下发前缀时，会把默认路由建成
+# `default from <wan-prefix>`，局域网 ULA 源地址匹配不到，转发直接 ENETUNREACH。
+# 这里在 wan/wan6 上线时补一条 metric 1024 的通用默认路由，下线时清掉。
+
+GW_DEV="${GW_DEV:-eth0}"
+GW_METRIC="${GW_METRIC:-1024}"
+
+find_gw() {
+	ip -6 route show default dev "$GW_DEV" 2>/dev/null |
+		awk '$1=="default"{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}'
+}
+
+add_route() {
+	local gw
+	gw=$(find_gw)
+	[ -n "$gw" ] || return 0
+	ip -6 route replace default via "$gw" dev "$GW_DEV" metric "$GW_METRIC" 2>/dev/null
+}
+
+del_route() {
+	ip -6 route del default dev "$GW_DEV" metric "$GW_METRIC" 2>/dev/null
+}
+
+case "$ACTION" in
+ifup)
+	case "$INTERFACE" in
+	wan | wan6) add_route ;;
+	esac
+	;;
+ifdown)
+	case "$INTERFACE" in
+	wan | wan6) del_route ;;
+	esac
+	;;
+esac
+
+exit 0
