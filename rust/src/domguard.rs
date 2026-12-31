@@ -87,6 +87,30 @@ function hasContent(el){
  }catch(e){}
  return false;
 }
+// mediaCtx：自身或近亲是播放器/媒体容器。播放器的透明交互层、封面层、结束层都长这样，
+// 结构上无法和广告遮罩区分，一律不碰（宁可漏，不误伤播放与选集）。
+function mediaCtx(el){
+ try{
+  var p=el,d=0;
+  while(p&&p.nodeType===1&&d<6){
+   var n=((p.id||"")+" "+(typeof p.className==="string"?p.className:"")).toLowerCase();
+   if(/(player|bpx|video-|video_|media|danmaku|dm-wrap|artplayer|dplayer|jwplayer|shaka|hls|playlist|episode)/.test(n))return true;
+   p=p.parentNode;d++;
+  }
+ }catch(e){}
+ return false;
+}
+// hasInteractive：块里有媒体、表单控件，或 3 个以上可点链接（选集/列表/播放列表），
+// 说明是交互主体而不是空壳广告层。
+function hasInteractive(el){
+ try{
+  if(!el.querySelector)return false;
+  if(el.querySelector("video,canvas,audio,input,select,textarea,[contenteditable=true]"))return true;
+  var n=el.querySelectorAll("button,[role=button],a[href],[tabindex],a").length;
+  if(n>=3)return true;
+ }catch(e){}
+ return false;
+}
 function judge(el){
  try{
   if(!el||el.nodeType!==1)return "";
@@ -103,12 +127,12 @@ function judge(el){
    return "";
   }
   var op=parseFloat(s.opacity||"1");
-  if(op<0.05&&s.pointerEvents!=="none"&&pct>=30)return "invisible-shield";
+  if(op<0.05&&s.pointerEvents!=="none"&&pct>=30&&z>=0&&!mediaCtx(el)&&!hasInteractive(el))return "invisible-shield";
   var pos=s.position;
-  if(tag==="svg"&&pct>=60&&z>=1000&&!hasContent(el))return "svg-overlay";
+  if(tag==="svg"&&pct>=60&&z>=1000&&!hasContent(el)&&!mediaCtx(el)&&!hasInteractive(el))return "svg-overlay";
   if(pos!=="fixed"&&pos!=="absolute")return "";
-  if(pct>=45&&z>=1000&&!hasContent(el))return "overlay-full";
-  if(pct>=5&&pct<=45&&z>=1000&&adMark(el)&&!hasContent(el))return "float-ad";
+  if(pct>=45&&z>=1000&&!hasContent(el)&&!mediaCtx(el)&&!hasInteractive(el))return "overlay-full";
+  if(pct>=5&&pct<=45&&z>=1000&&adMark(el)&&!hasContent(el)&&!mediaCtx(el))return "float-ad";
  }catch(e){}
  return "";
 }
