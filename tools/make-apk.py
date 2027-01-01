@@ -51,6 +51,8 @@ INFO_MAP = {
 APK_ARCH_ALIASES = {
     "amd64": "x86_64",
     "arm64": "aarch64",
+    "aarch64_generic": "aarch64",
+    "aarch64_cortex-a53": "aarch64",
     "armhf": "armv7",
     "i386": "x86",
 }

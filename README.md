@@ -79,26 +79,39 @@ dist/                         x86_64 安装包（ipk + apk）与校验值
 - **保存即生效**：保存后重写配置并重启 dnsmasq（约 1~2 秒解析中断）。dnsmasq 的 SIGHUP 不重读 conf-dir，也不会清掉已缓存的旧地址，因此不能用 reload。
 - **实测（国内网络，路由侧 curl 各 3 次）**：`github.com` 单地址成功率 `20.205.243.166` 2/3（0.6~0.7s）、`20.247.166.64` 3/3（0.7~2.9s）、`140.82.113.3` 3/3（2.4~5.5s）、`20.201.28.151` 0/3、`4.237.22.38` 0/3。三者同时下发给客户端后，客户端侧 `curl https://github.com` 3/3 成功、0.3~1.0s。
 
-## 安装（x86_64 安装包）
+## 安装（安装包）
 
-仓库内 `dist/` 同时提供两种包格式，内容完全一致（apk 由 ipk 的文件树和元数据转换而来，见 `tools/make-apk.py`）：
+仓库内 `dist/` 提供 **两种架构 × 两种包格式**，同架构内两种包内容完全一致（apk 由 ipk 的文件树和元数据转换而来，见 `tools/make-apk.py`）：
 
-| 格式 | 文件 | 大小 | SHA256 | 签名 | 适用 |
-| --- | --- | --- | --- | --- | --- |
-| ipk | `netsanitizer_1.0.1-r231_x86_64.ipk` | 46,932,779 B | `2d6326a3…ede53a8` | 无 | opkg 系（OpenWrt 24.10 及更早） |
-| apk | `netsanitizer-1.0.1-r231.apk` | 47,152,275 B | `1282d50c…6dd8a77` | 无 | apk 系（OpenWrt 25.x / apk-tools 3） |
+| 架构（包架构名） | 格式 | 文件 | 大小 | SHA256 |
+| --- | --- | --- | --- | --- |
+| x86_64（`x86_64`） | ipk | `netsanitizer_1.0.1-r232_x86_64.ipk` | 46,939,406 B | `e6aba046…e4471` |
+| x86_64（`x86_64`） | apk | `netsanitizer-1.0.1-r232.apk` | 47,155,258 B | `c8eb7dc6…102b` |
+| aarch64（`aarch64_cortex-a53`） | ipk | `netsanitizer_1.0.1-r232_aarch64_cortex-a53.ipk` | 43,987,973 B | `cec6a514…940f` |
+| aarch64（`aarch64_cortex-a53`） | apk | `netsanitizer-1.0.1-r232_aarch64.apk` | 44,169,904 B | `182df56c…4ca23` |
+
+- **ipk** 用于 opkg 系（OpenWrt 24.10 及更早）；**apk** 用于 apk 系（OpenWrt 25.x / apk-tools 3）。两种包都未签名。
+- **选哪个架构**：`x86_64` 是软路由/虚拟机（OpenWrt `x86/64`）；`aarch64_cortex-a53` 是 ARM64 开发板，如 **NanoPi R2S**（Rockchip RK3328）、NanoPi R4S、R5S 等 OpenWrt `rockchip/armv8` 子目标设备。装错架构的包 opkg/apk 会直接报架构不匹配，不会装坏系统。查自己设备该用哪个：
 
 ```sh
-# ipk（opkg）
-opkg install netsanitizer_1.0.1-r231_x86_64.ipk
+. /etc/openwrt_release && echo $DISTRIB_ARCH   # 例如 x86_64 或 aarch64_cortex-a53
+```
+
+```sh
+# ipk（opkg），按你设备的架构选文件名
+opkg install netsanitizer_1.0.1-r232_aarch64_cortex-a53.ipk   # ARM64 开发板
+opkg install netsanitizer_1.0.1-r232_x86_64.ipk               # x86 软路由
 /etc/init.d/netsanitizer start
 ```
 
 ```sh
 # apk（apk-tools 3）：本地单个包不在软件源索引里，装未签名包必须带 --allow-untrusted
-apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r231.apk
+apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r232_aarch64.apk   # ARM64 开发板
+apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r232.apk           # x86 软路由
 /etc/init.d/netsanitizer start
 ```
+
+- **内存提醒**：NanoPi R2S 只有 1 GB DDR4，装完（`/usr/bin` 约 107 MB 静态二进制）后建议把资源档调到「低」并在设置页关掉不必要的引擎，见下文「按设备内存选资源档」。
 
 - apk 包**未签名**，`apk verify` 会报 `UNTRUSTED signature`，安装时必须带 `--allow-untrusted`。完整性请用 `dist/*.sha256` 校验；`dist/netsanitizer.rsa.pub` 只是历史上签名包的公钥，当前包不再使用。
 - `--force-non-repository` 只针对“直接安装本地下载的单个 apk、不在软件源索引里”的情况，与签名无关。
@@ -131,7 +144,36 @@ cargo build --release --target x86_64-unknown-linux-musl \
 打包成 `.ipk`（无需 OpenWrt SDK，仓库内脚本直接组装）：
 
 ```sh
-python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r231
+python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r232
+```
+
+**交叉编到 ARM64（aarch64_cortex-a53）**：Go 侧直接整目录交叉编译，Rust 侧用 zig 作 CC 与链接器（仓库里给了两个 Windows/PowerShell 脚本，Linux 上把 `GOARCH`/`CC_*` 换成 seabreeze 的对应值即可）：
+
+```powershell
+tools\build-go-arm64.ps1     # GOOS=linux GOARCH=arm64 CGO_ENABLED=0 → build\arm64
+tools\build-musl-arm64.ps1   # cargo --target aarch64-unknown-linux-musl（zig cc + ld.lld）→ 合并进 build\arm64
+```
+
+拿到 `build\arm64`（19 个 aarch64 静态二进制，覆盖 `/usr/bin` 里同名文件，Go 版 `netsanitizer-dfi`/`-html` 不被 Rust 同名产物替换）后，用 `--bins` 让打包脚本从外部目录取二进制：
+
+```sh
+python3 tools/make-ipk.py --arch aarch64_cortex-a53 --version 1.0.1-r232 --bins build/arm64
+```
+
+`--bins` 会在组装完文件树后覆盖 `files/usr/bin` 下的同名文件，并把 `netsanitizerd-full.a/.b` 重新写成与主程序同源的副本（避免出现「主程序 arm64、A/B 槽还是 x86」）。打完后可自查：
+
+```sh
+python3 tools/verify-ipk.py dist/netsanitizer_1.0.1-r232_aarch64_cortex-a53.ipk
+# → control 的 Architecture，以及 data 内每个 ELF 的 e_machine 是否都是 aarch64
+```
+
+apk 由 ipk 转换，`tools/make-apk.py` 已把 `aarch64_cortex-a53` / `aarch64_generic` / `arm64` 映射为 apk 侧架构名 `aarch64`（转换需要 Linux 上的 `apk.static`）：
+
+```sh
+# 需要 apk-tools-static 里的 apk.static（x86_64 也能打包别的架构）
+APK_STATIC=/path/to/sbin/apk.static python3 tools/make-apk.py \
+  --ipk dist/netsanitizer_1.0.1-r232_aarch64_cortex-a53.ipk \
+  --out dist/netsanitizer-1.0.1-r232_aarch64.apk
 ```
 
 也可用 OpenWrt SDK 走 `netsanitizer/Makefile`（`make package/netsanitizer/compile V=s`）与 `luci-app-netsanitizer/Makefile`。
@@ -306,6 +348,6 @@ adkilld              ->   /usr/bin/netsanitizerd        # 旧名兼容链
 
 ## 版本
 
-- 当前基线：**1.0.1-r232**（Go 主程序与 Rust 边缘同版本号，x86_64 安装包见 `dist/` 与 Releases）
+- 当前基线：**1.0.1-r232**（Go 主程序与 Rust 边缘同版本号；x86_64 与 aarch64_cortex-a53 两种架构的安装包见 `dist/` 与 Releases）
 - 包名、配置路径、二进制名统一使用 `netsanitizer` 前缀，不再保留旧名。
 

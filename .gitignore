@@ -16,3 +16,6 @@ dist/*.apk
 dist/build/
 
 netsanitizer/src/dist/
+
+# 本地交叉编译中间产物（aarch64 等外部二进制目录）
+/build/

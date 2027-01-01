@@ -141,6 +141,39 @@ MANIFEST_PREFIXES = (
 MANIFEST_SELF = "/etc/netsanitizer/package-files.lst"
 
 
+def overlay_bins(stage, srcdir):
+    """用外部目录里的同名文件覆盖 /usr/bin 下的二进制（多架构构建用）。
+
+    仓库内 netsanitizer/files/usr/bin 放的是 x86_64 产物，构建 aarch64 时由
+    --bins 指向该架构的构建目录；只覆盖包内已存在的文件名，未列出的脚本不动。
+    """
+    if not srcdir:
+        return 0
+    if not os.path.isdir(srcdir):
+        raise SystemExit("找不到 --bins 目录: %s" % srcdir)
+    b = os.path.join(stage, "usr", "bin")
+    n = 0
+    for fn in sorted(os.listdir(srcdir)):
+        src = os.path.join(srcdir, fn)
+        if not os.path.isfile(src):
+            continue
+        dst = os.path.join(b, fn)
+        if not os.path.exists(dst):
+            print("overlay: 跳过 %s（不在包内文件清单）" % fn)
+            continue
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o755)
+        n += 1
+    # A/B 槽必须与主程序同源，覆盖后统一按主程序重写，避免出现「主程序 arm64、槽还是 x86」
+    main = os.path.join(b, "netsanitizerd")
+    if os.path.exists(main):
+        for slot in ("netsanitizerd-full.a", "netsanitizerd-full.b"):
+            shutil.copy2(main, os.path.join(b, slot))
+            os.chmod(os.path.join(b, slot), 0o755)
+    print("overlay: %d 个二进制来自 %s" % (n, srcdir))
+    return n
+
+
 def write_file_manifest(stage):
     """生成部署自检用的文件清单（只收程序与前端，配置和规则数据不参与）。
 
@@ -305,12 +338,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", default="x86_64")
     ap.add_argument("--version", default=None)
+    ap.add_argument("--bins", default=None,
+                    help="该架构的二进制目录，同名覆盖 /usr/bin（如 build/arm64）")
     ap.add_argument("--out", default=os.path.join(ROOT, "dist"))
     args = ap.parse_args()
     version = args.version or read_version()
     stage = tempfile.mkdtemp(prefix="nsz-ipk-")
     try:
         build_tree(stage, version)
+        overlay_bins(stage, args.bins)
         write_file_manifest(stage)
         make_ipk(stage, version, args.arch, args.out)
     finally:
