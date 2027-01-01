@@ -328,6 +328,39 @@ return '<svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg" aria-hidden=
 '<path d="M24 6.2 36.4 10.6V21.8C36.4 30.1 31.1 36.7 24 39.8 16.9 36.7 11.6 30.1 11.6 21.8V10.6Z" fill="rgba(255,255,255,.16)" stroke="#fff" stroke-width="3.2" stroke-linejoin="round"/>'+
 '<path d="M29.4 19.2C28 17.8 26.4 17.1 24.4 17.3 21.9 17.6 20.4 19 20.6 20.8 20.8 22.3 22.1 23 24.3 23.4 27.4 24 29 25 29.2 26.9 29.4 29.1 27.4 30.6 24.5 30.7 22.4 30.7 20.7 30.1 19.2 28.8" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 }
+function mountRoot(){return document.documentElement||document.body}
+function fitFixed(el,left,bottomOffset){
+try{
+var r=el.getBoundingClientRect();
+var vis=r.width>8&&r.height>8&&r.right>0&&r.bottom>0&&r.left<window.innerWidth&&r.top<window.innerHeight;
+if(vis){
+if(el.getAttribute("data-nszabs")==="1"){el.removeAttribute("data-nszabs");el.style.position="fixed";el.style.left=left+"px";el.style.bottom=bottomOffset+"px";el.style.top="auto"}
+return
+}
+el.setAttribute("data-nszabs","1");el.style.position="absolute";
+el.style.left=(window.pageXOffset+left)+"px";
+el.style.bottom="auto";
+el.style.top=(window.pageYOffset+window.innerHeight-bottomOffset-(el.offsetHeight||46))+"px"
+}catch(e){}
+}
+function ensureMounted(){
+try{
+var root=mountRoot();if(!root)return;
+if(!document.getElementById(STYLE_ID))injectStyle();
+var btn=window.__adkFab;
+if(btn){if(!root.contains(btn))root.appendChild(btn);fitFixed(btn,20,20)}
+if(frame&&!document.contains(frame)){frame=null;if(picking){ensureFrame();drawFrame()}}
+if(panel){if(!document.contains(panel)){panel=null;picking=false}else fitFixed(panel,20,70)}
+}catch(e){}
+}
+function watch(){
+ensureMounted();
+setInterval(ensureMounted,1000);
+window.addEventListener("scroll",ensureMounted,{passive:true});
+window.addEventListener("resize",ensureMounted);
+document.addEventListener("visibilitychange",function(){if(!document.hidden)ensureMounted()});
+try{var mo=new MutationObserver(ensureMounted);mo.observe(mountRoot(),{childList:true})}catch(e){}
+}
 function ready(){
 injectStyle();
 var btn=document.createElement("button");
@@ -339,6 +372,7 @@ btn.onclick=start;
 document.body.appendChild(btn);
 window.__adkFab=btn;
 document.addEventListener("keydown",function(e){if(hkMatch(e)){if(e.repeat)return;e.preventDefault();start()}})
+watch()
 }
 if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",ready);else ready();
 })();`
