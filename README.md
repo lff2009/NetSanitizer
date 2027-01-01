@@ -74,6 +74,7 @@ dist/                         x86_64 安装包（ipk + apk）与校验值
 
 - **生效位置在 dnsmasq**：客户端查询走的是 dnsmasq，而 dnsmasq 同时挂着 Go(15353) 与 Rust(15355) 两个过滤上游、谁先答用谁。只在上游里实现会“时灵时不灵”，所以插件把列表写成 dnsmasq 的 `address=/域名/地址`（`/etc/netsanitizer/dnsmasq.d/`，不覆盖任何既有配置），由 dnsmasq 直接应答。
 - **后缀匹配**：填 `github.com` 同时覆盖 `api.github.com`、`codeload.github.com` 等子域；写得更具体的域名（如 `api.github.com`）优先，同名多地址会一起下发由客户端按顺序尝试。
+- **注意子域连带**：`address=/github.com/...` 也会接管 `uploads.github.com` 这类“同一父域、但源站在别处”的子域。实测把 `github.com` 钉到三个可用地址后，GitHub Release 上传（`uploads.github.com`，真实解析 `alambic-origin.githubusercontent.com` → `20.205.243.161`）会被指到网页节点而失败。因此 `uploads.github.com` 已在内置直连名单 `passthrough.list` 中（大文件 POST 经 MITM 时上游响应头要等整个 body 收完才返回，30s 头超时必然触发），上传客户端走直连即可。
 - **保存即生效**：保存后重写配置并重启 dnsmasq（约 1~2 秒解析中断）。dnsmasq 的 SIGHUP 不重读 conf-dir，也不会清掉已缓存的旧地址，因此不能用 reload。
 - **实测（国内网络，路由侧 curl 各 3 次）**：`github.com` 单地址成功率 `20.205.243.166` 2/3（0.6~0.7s）、`20.247.166.64` 3/3（0.7~2.9s）、`140.82.113.3` 3/3（2.4~5.5s）、`20.201.28.151` 0/3、`4.237.22.38` 0/3。三者同时下发给客户端后，客户端侧 `curl https://github.com` 3/3 成功、0.3~1.0s。
 
@@ -83,18 +84,18 @@ dist/                         x86_64 安装包（ipk + apk）与校验值
 
 | 格式 | 文件 | 大小 | SHA256 | 签名 | 适用 |
 | --- | --- | --- | --- | --- | --- |
-| ipk | `netsanitizer_1.0.1-r226_x86_64.ipk` | 46,987,193 B | `9b1c1c1a…74c71dc` | 无 | opkg 系（OpenWrt 24.10 及更早） |
-| apk | `netsanitizer-1.0.1-r226.apk` | 47,218,771 B | `4f10fefd…140d1f7` | 无 | apk 系（OpenWrt 25.x / apk-tools 3） |
+| ipk | `netsanitizer_1.0.1-r228_x86_64.ipk` | 46,906,775 B | `20a9ff5b…b488c37` | 无 | opkg 系（OpenWrt 24.10 及更早） |
+| apk | `netsanitizer-1.0.1-r228.apk` | 47,127,078 B | `c4434ab8…e0f7c1d7` | 无 | apk 系（OpenWrt 25.x / apk-tools 3） |
 
 ```sh
 # ipk（opkg）
-opkg install netsanitizer_1.0.1-r226_x86_64.ipk
+opkg install netsanitizer_1.0.1-r228_x86_64.ipk
 /etc/init.d/netsanitizer start
 ```
 
 ```sh
 # apk（apk-tools 3）：本地单个包不在软件源索引里，装未签名包必须带 --allow-untrusted
-apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r226.apk
+apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r228.apk
 /etc/init.d/netsanitizer start
 ```
 
@@ -129,7 +130,7 @@ cargo build --release --target x86_64-unknown-linux-musl \
 打包成 `.ipk`（无需 OpenWrt SDK，仓库内脚本直接组装）：
 
 ```sh
-python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r226
+python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r228
 ```
 
 也可用 OpenWrt SDK 走 `netsanitizer/Makefile`（`make package/netsanitizer/compile V=s`）与 `luci-app-netsanitizer/Makefile`。
@@ -171,5 +172,5 @@ python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r226
 
 ## 版本
 
-- 当前基线：**1.0.1-r226**（Go 主程序与 Rust 边缘同版本号，x86_64 安装包见 `dist/`）
+- 当前基线：**1.0.1-r228**（Go 主程序与 Rust 边缘同版本号，x86_64 安装包见 `dist/` 与 Releases）
 - 包名、配置路径、二进制名统一使用 `netsanitizer` 前缀，不再保留旧名。

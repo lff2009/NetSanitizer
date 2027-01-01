@@ -1,9 +1,11 @@
 # dist —— x86_64 安装包（存放在 GitHub Releases）
 
-二进制安装包体积较大（ipk 约 45 MB、apk 约 45 MB），放在 git 树里会让每次 clone/push 都很重，也会让推送频繁被 GitHub 前端 502 打断，所以两种格式都挂在 **Releases** 页：
+1.0.1-r228 的两种包格式**同时**提供两处，任选其一：
 
-- 发布页：https://github.com/lff2009/NetSanitizer/releases
-- 当前版本：**1.0.1-r228**
+- **仓库本目录**：`dist/netsanitizer_1.0.1-r228_x86_64.ipk`、`dist/netsanitizer-1.0.1-r228.apk`（随 git 一起 clone 即可拿到）
+- **Releases 页**：https://github.com/lff2009/NetSanitizer/releases/tag/v1.0.1-r228
+
+早前版本只挂 Releases，是因为包体积大、直传到 GitHub 常被中间链路中断；本版两个包都已确认上传成功，同时也在 git 树里留了一份，避免上传通道再出问题时拿不到包。
 
 | 格式 | 文件 | 大小 | SHA256 | 签名 |
 | --- | --- | --- | --- | --- |

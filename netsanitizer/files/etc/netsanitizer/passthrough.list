@@ -16,6 +16,10 @@ qpic.cn
 qlogo.cn
 gtimg.cn
 
+# GitHub Release 上传：大文件 POST 经 MITM 时上游响应头要等整个 body 收完才返回，
+# 30s 头超时必然触发（命令行/客户端都表现为 502「上游连接失败」），故该域名走直连
+uploads.github.com
+
 # 豆包桌面客户端：心跳/配置域名走直通，避免 MITM/证书固定导致离线
 opt.doubao.com
 # 豆包 HTTP DNS（解析 opt/mcs/www/api5-normal 等域名），必须直通
