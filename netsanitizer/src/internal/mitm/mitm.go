@@ -834,6 +834,13 @@ func New(cfg *config.Runtime, authority *ca.Authority, pol *policy.Engine, rs *r
 	if cfg.Assistant && cfg.AssistantToken == "" {
 		s.cfg.AssistantToken = assistantToken()
 	}
+	// 旧版把页面助手的规则写在独立的 99-assistant.txt 里，用户在设置页看不到。
+	// 现在助手直接写自定义规则文件，启动时把旧文件里的规则搬过去（幂等），
+	// 并常驻一个轻量巡检，兼容“边缘进程还没升级、仍在写旧文件”的过渡期。
+	if cfg.Assistant {
+		go s.migrateLegacyAssistantRules()
+		go s.watchLegacyAssistantRules()
+	}
 	s.page.SetConfig(cfg.AntiAdblock, cfg.BehaviorGuard, cfg.AntiMode, "shadow")
 	s.page.SetRiskConfig(cfg.PageAutoEnforce, cfg.PageEnforceScore, cfg.PageEnforceWindow)
 	riskPath := cfg.PageEventLog

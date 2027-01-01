@@ -15,10 +15,14 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const PATH: &str = "/.well-known/netsanitizer-assistant/rules";
-pub const DEFAULT_RULES: &str = "/etc/netsanitizer/rules.d/99-assistant.txt";
+/// 助手规则直接写进 LuCI「自定义规则」页的文件，用户不用去别处找；
+/// 旧版单独写的 `99-assistant.txt` 在启动时合并进来。
+pub const CUSTOM_RULES: &str = "/etc/netsanitizer/rules.d/99-custom.txt";
+pub const LEGACY_RULES: &str = "/etc/netsanitizer/rules.d/99-assistant.txt";
+const LEGACY_STUB: &str =
+    "! 本文件的规则已合并到 99-custom.txt（设置页 → 自定义规则），可在这两处手工修改\n";
 pub const MAX_RULE_LEN: usize = 1024;
 pub const MAX_BODY: usize = 8 * 1024;
-pub const MAX_LINES: usize = 2000;
 
 /// 与 Go `assistantJS` 逐字同源；占位符在注入时替换。
 const ASSISTANT_JS: &str = include_str!("../assets/assistant.js");
@@ -37,9 +41,19 @@ impl Default for Config {
             enabled: true,
             token: String::new(),
             hotkey: "Alt+A".to_string(),
-            rules_path: DEFAULT_RULES.to_string(),
+            rules_path: CUSTOM_RULES.to_string(),
         }
     }
+}
+
+/// 归一化规则落盘位置：空值或仍是旧版独立文件时，一律指向自定义规则文件。
+/// 与 Go `assistantRulesPath` 同口径，双边缘不能各写各的。
+pub fn normalize_rules_path(raw: &str) -> String {
+    let p = raw.trim();
+    if p.is_empty() || Path::new(p) == Path::new(LEGACY_RULES) {
+        return CUSTOM_RULES.to_string();
+    }
+    p.to_string()
 }
 
 pub struct Assistant {
@@ -53,9 +67,7 @@ impl Assistant {
     pub fn new(cfg: Config) -> Self {
         let mut cfg = cfg;
         cfg.hotkey = sanitize_hotkey(&cfg.hotkey);
-        if cfg.rules_path.trim().is_empty() {
-            cfg.rules_path = DEFAULT_RULES.to_string();
-        }
+        cfg.rules_path = normalize_rules_path(&cfg.rules_path);
         let token = {
             let t = cfg.token.trim();
             if t.is_empty() {
@@ -127,35 +139,35 @@ impl Assistant {
         }
     }
 
-    /// 追加/删除一条规则。先写 `.tmp` 再 rename，避免规则文件被半截内容顶掉。
+    /// 追加/删除一条规则。目标文件就是 LuCI「自定义规则」页那份，所以只能改自己这一行：
+    /// 注释、空行、分组顺序、用户手写的其它规则全部按原样保留。先写 `.tmp.<pid>` 再 rename。
     pub fn write_rule(&self, action: &str, rule: &str) -> std::io::Result<usize> {
         let _guard = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
         let path = self.cfg.rules_path.as_str();
         let raw = std::fs::read(path).unwrap_or_default();
-        let text = String::from_utf8_lossy(&raw).to_string();
-        let mut out: Vec<String> = Vec::new();
+        let text = String::from_utf8_lossy(&raw).replace("\r\n", "\n");
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        if lines.last() == Some(&"") {
+            lines.pop();
+        }
+        let add = action != "delete";
+        let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
         let mut seen = false;
-        for line in text.split('\n') {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('!') || line.starts_with('#') {
-                continue;
-            }
-            if line == rule {
+        for line in lines {
+            let t = line.trim();
+            let is_rule = !t.is_empty() && !t.starts_with('!') && !t.starts_with('#');
+            if is_rule && t == rule {
                 seen = true;
-                if action == "delete" {
+                if !add {
                     continue;
                 }
             }
             out.push(line.to_string());
         }
-        if action != "delete" && !seen {
+        if add && !seen {
             out.push(rule.to_string());
         }
-        if out.len() > MAX_LINES {
-            out.drain(0..out.len() - MAX_LINES);
-        }
-        let mut buf = String::with_capacity(out.len() * 40 + 64);
-        buf.push_str("! NetSanitizer 页面助手写入，可在 LuCI 规则页逐条删除\n");
+        let mut buf = String::with_capacity(out.len() * 48 + 64);
         for line in &out {
             buf.push_str(line);
             buf.push('\n');
@@ -163,14 +175,52 @@ impl Assistant {
         if let Some(parent) = Path::new(path).parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = format!("{path}.tmp");
+        let tmp = format!("{path}.tmp.{}", std::process::id());
         {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(buf.as_bytes())?;
             f.flush()?;
         }
-        std::fs::rename(&tmp, path)?;
-        Ok(out.len())
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(count_rules(&out))
+    }
+
+    /// 把旧版 99-assistant.txt 的规则并进自定义规则文件，再把旧文件收成一行注释。
+    /// 幂等：重复调用不会重复写入。
+    pub fn migrate_legacy(&self) -> usize {
+        let raw = match std::fs::read(LEGACY_RULES) {
+            Ok(v) => v,
+            Err(_) => return 0,
+        };
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let legacy: Vec<String> = text
+            .split('\n')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.starts_with('!') && !s.starts_with('#'))
+            .map(|s| s.to_string())
+            .collect();
+        if legacy.is_empty() {
+            return 0;
+        }
+        let mut moved = 0;
+        for r in &legacy {
+            if self.write_rule("add", r).is_err() {
+                break;
+            }
+            moved += 1;
+        }
+        if moved == legacy.len() {
+            if std::fs::write(LEGACY_RULES, LEGACY_STUB).is_ok() {
+                eprintln!("assistant: migrated {moved} legacy rules into {CUSTOM_RULES}");
+            }
+        }
+        if moved > 0 {
+            self.reload();
+        }
+        moved
     }
 
     /// 写规则后热载。放到独立线程里做，避免阻塞边缘请求；10 秒内只触发一次。
@@ -224,6 +274,15 @@ pub fn sanitize_hotkey(v: &str) -> String {
         return "Alt+A".to_string();
     }
     kept
+}
+
+/// 只数“会被当规则加载”的行，注释与空行不算（与 Go `countRuleLines` 同口径）。
+fn count_rules(lines: &[String]) -> usize {
+    lines
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.starts_with('!') && !s.starts_with('#'))
+        .count()
 }
 
 /// 只接受可表达的规则形态：`||`/`@@` 网络规则，或 `host##`/`#@#`/`#?#`/`#$?#` 元素隐藏。
@@ -343,6 +402,33 @@ mod tests {
         assert!(text.contains("example.com##.banner"));
         assert!(!text.contains("||ads.example^"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    // 目标文件是用户在 LuCI「自定义规则」页手写的那份：只允许动自己这一行，
+    // 注释、空行、分组顺序都不能被重排或丢掉。
+    #[test]
+    fn write_rule_keeps_user_content() {
+        let (a, path) = tmp_assistant("keep");
+        let orig = "! 用户注释\n||t7z.cupid.iqiyi.com^$important\n\n# 分组：爱奇艺\niqiyi.com##.qy-plist-ad\n";
+        std::fs::write(&path, orig).unwrap();
+        let n = a.write_rule("add", "bilibili.com##.rec").unwrap();
+        assert_eq!(n, 3);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with(orig), "user content changed: {after}");
+        assert!(after.ends_with("bilibili.com##.rec\n"));
+        // 重复添加不重复写
+        assert_eq!(a.write_rule("add", "bilibili.com##.rec").unwrap(), 3);
+        // 删掉后回到原文
+        assert_eq!(a.write_rule("delete", "bilibili.com##.rec").unwrap(), 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), orig);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rules_path_normalizes_to_custom() {
+        assert_eq!(normalize_rules_path(""), CUSTOM_RULES);
+        assert_eq!(normalize_rules_path(LEGACY_RULES), CUSTOM_RULES);
+        assert_eq!(normalize_rules_path("/tmp/pick.txt"), "/tmp/pick.txt");
     }
 
     #[test]

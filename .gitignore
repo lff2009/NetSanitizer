@@ -15,3 +15,4 @@ dist/*.apk
 # 打包中间产物（编译出的守护进程等）
 dist/build/
 
+netsanitizer/src/dist/

@@ -4,16 +4,26 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/netsanitizer/netsanitizer/internal/rulefile"
 )
 
 const assistantPath = "/.well-known/netsanitizer-assistant/rules"
+
+// 助手保存的规则直接写进 LuCI「自定义规则」页对应的文件，用户不用再去别处找，
+// 保存后立刻能在设置页看到并手工修改。旧版单独写的 99-assistant.txt 会被合并过来。
+const (
+	assistantCustomRules = "/etc/netsanitizer/rules.d/99-custom.txt"
+	assistantLegacyRules = "/etc/netsanitizer/rules.d/99-assistant.txt"
+	assistantLegacyStub  = "! 本文件的规则已合并到 99-custom.txt（设置页 → 自定义规则），可在这两处手工修改\n"
+)
 
 func assistantToken() string {
 	b := make([]byte, 16)
@@ -118,53 +128,74 @@ func validAssistantRule(rule string) bool {
 	return false
 }
 
+// assistantRulesPath 决定规则落盘位置。uci 里若还是旧默认值（单独文件）或为空，
+// 一律归一化到 LuCI「自定义规则」页的文件，避免助手规则藏在别的文件里看不到。
+func (s *Server) assistantRulesPath() string {
+	return rulefile.NormalizePath(s.cfg.AssistantRules, assistantLegacyRules, assistantCustomRules)
+}
+
+// countRuleLines 只数“会被当规则加载”的行，注释与空行不算。
+func countRuleLines(lines []string) int { return rulefile.CountRules(lines) }
+
+// writeAssistantRuleLocked 在已持有 assistantMu 的前提下增删一行规则。
+// 目标文件是用户在 LuCI 里手工编辑的自定义规则文件，所以交给 rulefile 做最小改动：
+// 命中就删、没命中就追加，其余行原样保留。
+func (s *Server) writeAssistantRuleLocked(action, rule string) (int, error) {
+	return rulefile.WriteRule(s.assistantRulesPath(), action, rule)
+}
+
 func (s *Server) writeAssistantRule(action, rule string) (int, error) {
 	s.assistantMu.Lock()
 	defer s.assistantMu.Unlock()
-	path := s.cfg.AssistantRules
-	if path == "" {
-		path = "/etc/netsanitizer/rules.d/99-assistant.txt"
+	return s.writeAssistantRuleLocked(action, rule)
+}
+
+// migrateLegacyAssistantRules 把旧版 99-assistant.txt 里的规则搬进自定义规则文件，
+// 再把旧文件收成一行注释，避免同一规则被两个文件重复加载。幂等，重复执行不会重复写入。
+func (s *Server) migrateLegacyAssistantRules() {
+	raw, err := os.ReadFile(assistantLegacyRules)
+	if err != nil {
+		return
 	}
-	raw, _ := os.ReadFile(path)
-	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
-	out := make([]string, 0, len(lines)+1)
-	seen := false
-	for _, ln := range lines {
-		ln = strings.TrimSpace(ln)
-		if ln == "" || strings.HasPrefix(ln, "!") || strings.HasPrefix(ln, "#") {
+	var legacy []string
+	for _, ln := range strings.Split(string(raw), "\n") {
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "!") || strings.HasPrefix(t, "#") {
 			continue
 		}
-		if ln == rule {
-			seen = true
-			if action == "delete" {
-				continue
-			}
+		legacy = append(legacy, t)
+	}
+	if len(legacy) == 0 {
+		return
+	}
+	s.assistantMu.Lock()
+	moved := 0
+	for _, r := range legacy {
+		if _, err := s.writeAssistantRuleLocked("add", r); err != nil {
+			break
 		}
-		out = append(out, ln)
+		moved++
 	}
-	if action != "delete" && !seen {
-		out = append(out, rule)
+	if moved == len(legacy) {
+		if err := os.WriteFile(assistantLegacyRules, []byte(assistantLegacyStub), 0o644); err == nil {
+			fmt.Fprintf(os.Stderr, "assistant: migrated %d legacy rules into %s\n", moved, assistantCustomRules)
+		}
 	}
-	if len(out) > 2000 {
-		out = out[len(out)-2000:]
+	s.assistantMu.Unlock()
+	if moved > 0 {
+		go s.reloadAssistantRules()
 	}
-	var b strings.Builder
-	b.WriteString("! NetSanitizer 页面助手写入，可在 LuCI 规则页逐条删除\n")
-	for _, ln := range out {
-		b.WriteString(ln)
-		b.WriteByte('\n')
+}
+
+// watchLegacyAssistantRules 兜住“边缘进程还是旧版、只会写 99-assistant.txt”的情况：
+// 每 3 秒看一眼旧文件，里面出现规则就搬进自定义规则文件、并把旧文件收成一行注释。
+// 新版边缘直接写自定义规则文件，这里读不到内容自然不动作；两端同时升级也不会重复搬。
+func (s *Server) watchLegacyAssistantRules() {
+	t := time.NewTicker(3 * time.Second)
+	defer t.Stop()
+	for range t.C {
+		s.migrateLegacyAssistantRules()
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return 0, err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
-		return 0, err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return 0, err
-	}
-	return len(out), nil
 }
 
 func (s *Server) reloadAssistantRules() {

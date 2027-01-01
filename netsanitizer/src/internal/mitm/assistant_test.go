@@ -4,6 +4,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/netsanitizer/netsanitizer/internal/config"
 )
 
 func TestAssistantJSSelectionControls(t *testing.T) {
@@ -35,6 +37,30 @@ func TestValidAssistantRule(t *testing.T) {
 	}
 }
 
+// 页面助手保存的规则必须落在 LuCI「自定义规则」页那份文件上，
+// 否则用户在设置页看不到、也没法手工改；旧版独立文件的配置要自动归一化。
+func TestAssistantRulesPathNormalization(t *testing.T) {
+	s := &Server{cfg: &config.Runtime{Assistant: true, AssistantRules: "/etc/netsanitizer/rules.d/99-assistant.txt"}}
+	if got := s.assistantRulesPath(); got != assistantCustomRules {
+		t.Fatalf("legacy path should normalize to custom rules, got %q", got)
+	}
+	s.cfg.AssistantRules = ""
+	if got := s.assistantRulesPath(); got != assistantCustomRules {
+		t.Fatalf("empty path should normalize to custom rules, got %q", got)
+	}
+	s.cfg.AssistantRules = "/tmp/user-picked.txt"
+	if got := s.assistantRulesPath(); got != "/tmp/user-picked.txt" {
+		t.Fatalf("explicit path must be respected, got %q", got)
+	}
+}
+
+// 增删行的细节由 internal/rulefile 覆盖；这里只钉住“落到自定义规则文件”这个约定。
+func TestCountRuleLines(t *testing.T) {
+	if n := countRuleLines([]string{"! c", "", "||a^", "# x", "b.com##.y"}); n != 2 {
+		t.Fatalf("expected 2 rule lines, got %d", n)
+	}
+}
+
 func TestIsCrossSite(t *testing.T) {
 	r := httptest.NewRequest("GET", "https://ads.example.net/x", nil)
 	r.Header.Set("Sec-Fetch-Site", "cross-site")
@@ -51,3 +77,4 @@ func TestIsCrossSite(t *testing.T) {
 		t.Fatal("referer fallback")
 	}
 }
+

@@ -277,8 +277,10 @@ impl EdgeArgs {
             assistant: cfg.get_bool("assistant", true),
             assistant_token: cfg.get("assistant_token", ""),
             assistant_hotkey: cfg.get("assistant_hotkey", "Alt+A"),
-            assistant_rules: arg(raw, "--assistant-rules")
-                .unwrap_or_else(|| cfg.get("assistant_rules", "/etc/netsanitizer/rules.d/99-assistant.txt")),
+            assistant_rules: assistant::normalize_rules_path(
+                &arg(raw, "--assistant-rules")
+                    .unwrap_or_else(|| cfg.get("assistant_rules", assistant::CUSTOM_RULES)),
+            ),
             latent: cfg.get_bool("latent_enabled", true),
             latent_mode: cfg.get("latent_mode", "shadow").trim().to_ascii_lowercase(),
             latent_threshold: cfg

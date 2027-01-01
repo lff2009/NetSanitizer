@@ -85,18 +85,18 @@ dist/                         x86_64 安装包（ipk + apk）与校验值
 
 | 格式 | 文件 | 大小 | SHA256 | 签名 | 适用 |
 | --- | --- | --- | --- | --- | --- |
-| ipk | `netsanitizer_1.0.1-r229_x86_64.ipk` | 46,913,566 B | `6d40c9e6…0c9fbc797` | 无 | opkg 系（OpenWrt 24.10 及更早） |
-| apk | `netsanitizer-1.0.1-r229.apk` | 47,128,640 B | `ec553cbe…ff11929` | 无 | apk 系（OpenWrt 25.x / apk-tools 3） |
+| ipk | `netsanitizer_1.0.1-r230_x86_64.ipk` | 46,924,404 B | `24532bcc…980f0a9f` | 无 | opkg 系（OpenWrt 24.10 及更早） |
+| apk | `netsanitizer-1.0.1-r230.apk` | 47,131,605 B | `807e777a…c98695d9d5` | 无 | apk 系（OpenWrt 25.x / apk-tools 3） |
 
 ```sh
 # ipk（opkg）
-opkg install netsanitizer_1.0.1-r229_x86_64.ipk
+opkg install netsanitizer_1.0.1-r230_x86_64.ipk
 /etc/init.d/netsanitizer start
 ```
 
 ```sh
 # apk（apk-tools 3）：本地单个包不在软件源索引里，装未签名包必须带 --allow-untrusted
-apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r229.apk
+apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r230.apk
 /etc/init.d/netsanitizer start
 ```
 
@@ -131,7 +131,7 @@ cargo build --release --target x86_64-unknown-linux-musl \
 打包成 `.ipk`（无需 OpenWrt SDK，仓库内脚本直接组装）：
 
 ```sh
-python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r229
+python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r230
 ```
 
 也可用 OpenWrt SDK 走 `netsanitizer/Makefile`（`make package/netsanitizer/compile V=s`）与 `luci-app-netsanitizer/Makefile`。
@@ -173,5 +173,5 @@ python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r229
 
 ## 版本
 
-- 当前基线：**1.0.1-r229**（Go 主程序与 Rust 边缘同版本号，x86_64 安装包见 `dist/` 与 Releases）
+- 当前基线：**1.0.1-r230**（Go 主程序与 Rust 边缘同版本号，x86_64 安装包见 `dist/` 与 Releases）
 - 包名、配置路径、二进制名统一使用 `netsanitizer` 前缀，不再保留旧名。
