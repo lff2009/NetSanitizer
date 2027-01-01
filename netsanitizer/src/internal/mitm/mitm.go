@@ -3014,32 +3014,24 @@ func isYARAContentType(ct, p string) bool {
 // 一律带 qd_tvid=<数字>。只按「路径 + 空 tvid」判定，不动整域。
 func isIqiyiAdCreative(host, pth, rawQuery string) bool {
 	lh := strings.ToLower(host)
-	if !strings.HasSuffix(lh, ".inter.71edge.com") {
+	// 广告素材落在爱奇艺自有 CDN：既有 *.inter.71edge.com，也有
+	// pcw-data.video.iqiyi.com / data.video.iqiyi.com（与正片同域）。
+	if !(strings.HasSuffix(lh, ".inter.71edge.com") || strings.HasSuffix(lh, ".video.iqiyi.com")) {
 		return false
 	}
 	lp := strings.ToLower(pth)
+	// 正片分片走 /videos/v0/… 与 /dash，只有广告素材在 /videos/other/ 下，
+	// 因此按路径判定，不再依赖 qd_tvid 参数（实测素材只带 pv / cross-domain）。
 	if !strings.Contains(lp, "/videos/other/") {
 		return false
 	}
-	media := false
+	_ = rawQuery
 	for _, ext := range []string{".f4v", ".mp4", ".m4s", ".ts", ".flv"} {
 		if strings.HasSuffix(lp, ext) {
-			media = true
-			break
+			return true
 		}
 	}
-	if !media || rawQuery == "" {
-		return false
-	}
-	i := strings.Index(rawQuery, "qd_tvid=")
-	if i < 0 {
-		return false
-	}
-	rest := rawQuery[i+len("qd_tvid="):]
-	if j := strings.IndexByte(rest, '&'); j >= 0 {
-		rest = rest[:j]
-	}
-	return rest == ""
+	return false
 }
 
 // isIqiyiHost 判断是否为爱奇艺播放页所在站点（注入跳过脚本用）。
@@ -3048,11 +3040,12 @@ func isIqiyiHost(host string) bool {
 	return h == "iqiyi.com" || strings.HasSuffix(h, ".iqiyi.com") || h == "71edge.com" || strings.HasSuffix(h, ".71edge.com")
 }
 
-// iqiyiSkipJS 在播放页里盯住广告 <video>（素材来自 *.inter.71edge.com/videos/other/），
+// iqiyiSkipJS 在播放页里盯住广告 <video>（素材来自 /videos/other/，主机可能是
+// *.inter.71edge.com，也可能是 pcw-data.video.iqiyi.com / data.video.iqiyi.com），
 // 一旦发现它的总时长大于 1 秒，就把播放进度直接推到结尾，让播放器收到 ended
 // 回调继续放正片。素材顶替或 404 都改不了广告配置里的倒计时，只有这条路径能
 // 真正缩短等待。脚本幂等、失败静默，不影响正常播放。
-const iqiyiSkipJS = `<script id="netsanitizer-iqiyi-skip">(function(){if(window.__akIQSkip)return;window.__akIQSkip=1;var AD='/videos/other/';var n=0,adUI=0;function byURL(v){try{var s=(v.currentSrc||v.src||'');return s.indexOf('inter.71edge.com')>=0&&s.indexOf(AD)>=0}catch(e){return false}}function byUI(v){try{var d=v.duration;return adUI&&/^blob:/.test(v.currentSrc||v.src||'')&&d>4&&d<200}catch(e){return false}}function seek(v){try{var d=v.duration;if(!d||!isFinite(d)||d<2)return;if(v.currentTime<d-1.2){v.currentTime=d-0.8;try{v.play()}catch(e){}}}catch(e){}}function tick(){try{if((n++%4)===0){try{var t=document.body?document.body.textContent:'';adUI=t&&t.indexOf('秒后可跳过广告')>=0?1:0}catch(e){}}var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){var v=vs[i];if(!(byURL(v)||byUI(v)))continue;seek(v)}}catch(e){}}setInterval(tick,400);document.addEventListener('DOMContentLoaded',tick,true);if(document.body)tick();else document.addEventListener('DOMContentLoaded',tick,false)})();</script>`
+const iqiyiSkipJS = `<script id="netsanitizer-iqiyi-skip">(function(){if(window.__akIQSkip)return;window.__akIQSkip=1;var AD='/videos/other/';var n=0,adUI=0;function isAd(s){try{if(!s||s.indexOf(AD)<0)return false;return s.indexOf('iqiyi.com')>=0||s.indexOf('71edge.com')>=0}catch(e){return false}}function byURL(v){try{return isAd(v.currentSrc||v.src||'')}catch(e){return false}}function byUI(v){try{var d=v.duration;return adUI&&/^blob:/.test(v.currentSrc||v.src||'')&&d>4&&d<200}catch(e){return false}}function seek(v){try{var d=v.duration;if(!d||!isFinite(d)||d<2)return;if(v.currentTime<d-1.2){v.currentTime=d-0.8;try{v.play()}catch(e){}}}catch(e){}}function tick(){try{if((n++%4)===0){try{var t=document.body?document.body.textContent:'';adUI=t&&t.indexOf('秒后可跳过广告')>=0?1:0}catch(e){}}var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){var v=vs[i];if(!(byURL(v)||byUI(v)))continue;seek(v)}}catch(e){}}setInterval(tick,400);document.addEventListener('DOMContentLoaded',tick,true);if(document.body)tick();else document.addEventListener('DOMContentLoaded',tick,false)})();</script>`
 
 func writeRedirectStub(w http.ResponseWriter, redir string) {
 	var body []byte
