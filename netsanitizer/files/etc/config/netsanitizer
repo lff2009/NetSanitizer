@@ -310,9 +310,11 @@ config netsanitizer 'main'
 	option yara_socket '/tmp/netsanitizer-yara.sock'
 	option yara_status '/tmp/netsanitizer-yara/status.json'
 
-	# 上游（回源）代理默认关闭：留空即所有回源直连源站。
-	# 开源版本不预置任何第三方或私有上游地址；需要时自行填写 upstream_proxy 并显式开启本开关。
-	option upstream_proxy_enable '0'
+	# 上游（回源）代理：开源版本不预置任何第三方或私有上游地址，upstream_proxy 留空
+	# 即所有回源直连源站（开关为 1 但地址为空时等价于关闭）。
+	# 总开关默认 1，与设置页「启用上游代理」的显示默认值保持一致；填了地址就生效，
+	# 需要彻底禁用时在设置页取消勾选（写入 0）。
+	option upstream_proxy_enable '1'
 	option upstream_proxy ''
 	# 按目标域名解析出的 IP 归属选择上游：国内 IP 直连，国外 IP 走 upstream_proxy。
 	# 仅在 upstream_proxy 非空时生效；DNS 失败、空结果或国内外混合 IP 一律按国外处理。

@@ -639,6 +639,13 @@ return view.extend({
 		if (semKB > 512 || (semKB > 0 && semKB < 64))
 			uci.set('netsanitizer', 'main', 'semantic_max_kb', '512');
 
+		/* 上游代理总开关缺键时补写：老版本配置里没有 upstream_proxy_enable，
+		   页面按 default=1 渲染成勾选、后端按缺省判断，一旦两处默认不一致就会
+		   “显示已启用、实际只走直连”。这里把显示值落成显式 1，保存后即写入配置，
+		   取消勾选时 LuCI 会写 0，语义明确。 */
+		if (uci.get('netsanitizer', 'main', 'upstream_proxy_enable') === undefined)
+			uci.set('netsanitizer', 'main', 'upstream_proxy_enable', '1');
+
 		var m, s, o, allOpts = [], optTab, activeTab = 'runtime';
 		/* 标题行兜底：某些 LuCI 版本 rawhtml 不生效，<h3> 会变成纯文本，这里用 name 反查标题 */
 		var tabTitles = {};
@@ -1261,7 +1268,9 @@ return view.extend({
 		startTab('dfi', _('DFI'));
 
 		o = optTab(form.Flag, 'dfi_enabled', _('启用 DFI 流量分类'));
-		o.default = '0';
+		/* 默认 1，与 uci 默认值和 config.go 的缺省一致：写成 0 时配置缺键会让
+		   页面显示未勾选、实际后端按启用运行（显示与运行相反）。 */
+		o.default = '1';
 		o.rmempty = false;
 		o.description = _('独立进程 netsanitizer-dfi 读取 P0 流快照，用包长/间隔/突发等形状特征给流打分。它不抓包、不改转发路径；拦截模式下才把高置信度域名交给 netsanitizerd 执行。需要同时启用“流量观察”。');
 

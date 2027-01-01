@@ -143,7 +143,7 @@ python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r231
 | 项 | 默认 | 说明 |
 | --- | --- | --- |
 | `upstream_proxy` | 空 | 回源代理地址。开源默认不预置任何第三方或私有上游地址，留空即全部直连源站。 |
-| `upstream_proxy_enable` | `0` | 上游代理总开关，默认关闭。 |
+| `upstream_proxy_enable` | `1` | 上游代理总开关，默认开启。地址为空时等价于关闭（只走直连），不会把流量推到不存在的代理上；r232 起缺键也按开启处理，与设置页显示一致。 |
 | `upstream_ip_route` | `0` | 按目标 IP 归属分流（国内直连 / 国外走代理），仅在代理开启且地址非空时生效。 |
 | `dns_upstream` | 空 | 自定义上游 DNS，留空由系统 resolv.conf 决定。 |
 | `rule_sub_*` | 仅公共源 | 默认只带公共过滤列表（如 AdGuard 官方列表、firehol/ipsum 情报源），不含任何私人服务器。 |
@@ -215,13 +215,15 @@ uci commit netsanitizer
 
 | 项 | 推荐值 | 理由 |
 | --- | --- | --- |
-| `upstream_proxy_enable` | `1` | 总开关，关掉时下面的地址不生效 |
+| `upstream_proxy_enable` | `1`（默认即 1） | 总开关，关掉时下面的地址不生效；r232 起缺键也按开启处理，与设置页勾选一致 |
 | `upstream_proxy` | `http://127.0.0.1:7890`（示例） | 只支持 `http://` 的 CONNECT；`https`/`socks` 会退回标准 Transport |
 | `upstream_ip_route` | `1` | 按解析 IP 分流：国内直连、境外走代理，国内站不白绕一圈 |
 | `upstream_fallback` | `1` | 首选出口失败自动换另一条；**r231 起即使设 0 也保留「直连失败→代理补一次」的单向兜底**，但设 1 才同时获得代理熔断 |
 | `upstream_h2` / `upstream_utls` | `1` / `1` | 按 Chrome 指纹与 h2 回源，少踩「源站按指纹返回 403」 |
 | `upstream_header_timeout` | `30`（默认） | 单位秒，范围 5–120。**不要低于 15**：h2 到 h1 的降级重试也需要在同一个窗口内完成 |
 | `quic_mode` | `block` | QUIC 走 UDP，代理普遍不接管；放行会让部分站点的广告从 H3 旁路掉 |
+
+r232 起的行为细节：某个域名**第一次**回源失败（TLS 被卡住或响应头超时，github 这类「TCP 能连、body 下不动」就是典型）就会把该 host 划进 10 分钟的「直连不可用」窗口，后续请求直接走代理，不必先白等一次超时；没配代理时日志明确写 `no upstream proxy configured (direct only)`，不会假装在走代理。
 
 ```sh
 uci set netsanitizer.main.upstream_proxy_enable='1'
