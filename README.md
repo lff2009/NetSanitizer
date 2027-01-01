@@ -288,8 +288,24 @@ uci commit netsanitizer
 - 命令行等价调用：`/usr/bin/netsanitizer-deploycheck --refresh`，或 `ubus call netsanitizer deploycheck '{"refresh":true}'`；结果缓存 60 秒，`--refresh` 忽略缓存。
 - 包内 `netsanitizerd-full` 是软链、现场常被做成独立副本，自检按“内容相同即通过”兼容两种形态。
 
+### 双槽（A/B）的标准形态
+
+升级靠 `netsanitizer-upgrade`：写非活动槽 → 切软链 → 重启 → 30 秒健康检查（看状态文件里有没有 `ruleset_id`）→ 失败自动切回原槽。所以磁盘上应该只有 **两份实体**：
+
+```
+netsanitizerd-full.a      实体（活动槽）
+netsanitizerd-full.b      实体（空闲槽，下次升级写这里）
+netsanitizerd-full   ->   /usr/bin/netsanitizerd-full.a
+netsanitizerd        ->   /usr/bin/netsanitizerd-full
+adkilld              ->   /usr/bin/netsanitizerd        # 旧名兼容链
+```
+
+手工 `cp` 覆盖部署会把 `netsanitizerd` 和 `netsanitizerd-full` 也变成独立副本（多占约 32MB），此时用两条软链换回去即可，`package-files.lst` 不用改：自检的 `wc -c` 与 `md5sum` 都跟随软链，结果仍是「一致」。
+
+二进制备份按「每个基线只保留最近两代」管理（当前 + 上一个），旧备份留在 `/usr/bin` 会持续占 overlay；`*.bak*` 不参与自检的「多出文件」判定。
+
 ## 版本
 
-- 当前基线：**1.0.1-r231**（Go 主程序与 Rust 边缘同版本号，x86_64 安装包见 `dist/` 与 Releases）
+- 当前基线：**1.0.1-r232**（Go 主程序与 Rust 边缘同版本号，x86_64 安装包见 `dist/` 与 Releases）
 - 包名、配置路径、二进制名统一使用 `netsanitizer` 前缀，不再保留旧名。
 
