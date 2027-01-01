@@ -8,7 +8,7 @@
 // 浏览器对 luci-static 只有 ETag/Last-Modified、没有 Cache-Control，Chrome 会按
 // 启发式缓存旧的 JS，导致部署后仍看到旧界面（例如新增的“守卫/SNI”引擎列显示为 —）。
 // 这里主动拉一次服务端构建号做比对，不一致就在页面顶部给出强制刷新提示。
-var UI_BUILD = '20261231-2210';
+var UI_BUILD = '20270101-2345';
 
 var callStatus = rpc.declare({ object: 'netsanitizer', method: 'status' });
 // 内容层命中（HTML 净化 / 语义块删除 / CSS 注入）只落在 Go 主程序的状态文件里；

@@ -118,8 +118,30 @@ def build_tree(stage, version):
     for d in ("certs", "cache", "rules.d", "snapshots", "yara/core", "yara/user"):
         os.makedirs(os.path.join(stage, "etc", "netsanitizer", d), exist_ok=True)
 
-    # 前端缓存版本戳
-    stamp = version.split("-")[0].replace(".", "") + "-" + time.strftime("%Y%m%d")
+    # 前端缓存版本戳：三处必须同源，否则设置页会一直提示「界面资源有更新」
+    #   1) /www/luci-static/resources/view/netsanitizer/ui-build.txt  —— 服务端上报的构建号
+    #   2) 视图 JS 里的 var UI_BUILD = '...'                          —— 前端自报的构建号
+    #   3) /usr/share/luci/menu.d 的 action.version                    ——— 决定浏览器缓存键
+    # 时间戳精确到分钟，每次打包都会变，保证浏览器一定会换缓存。
+    ui_build = time.strftime("%Y%m%d-%H%M")
+    if os.environ.get("NETSANITIZER_UI_BUILD"):
+        ui_build = os.environ["NETSANITIZER_UI_BUILD"].strip()
+    view_dir = os.path.join(stage, "www", "luci-static", "resources", "view", "netsanitizer")
+    if os.path.isdir(view_dir):
+        ub = os.path.join(view_dir, "ui-build.txt")
+        with open(ub, "w", newline="\n") as f:
+            f.write(ui_build + "\n")
+        for fn in sorted(os.listdir(view_dir)):
+            if not fn.endswith(".js"):
+                continue
+            fp = os.path.join(view_dir, fn)
+            src = open(fp, "r", encoding="utf-8").read()
+            new = re.sub(r"var UI_BUILD = '[^']*';", "var UI_BUILD = '%s';" % ui_build, src)
+            if new != src:
+                open(fp, "w", encoding="utf-8", newline="\n").write(new)
+                print("ui-build: %s -> %s" % (fn, ui_build))
+
+    stamp = version.split("-")[0].replace(".", "") + "-" + ui_build.replace("-", "")
     menu = os.path.join(stage, "usr", "share", "luci", "menu.d", "luci-app-netsanitizer.json")
     if os.path.exists(menu):
         txt = open(menu, "r", encoding="utf-8").read()

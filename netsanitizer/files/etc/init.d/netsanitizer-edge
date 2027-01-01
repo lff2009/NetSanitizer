@@ -41,8 +41,10 @@ start_service() {
     [ "$mode" = "rust" ] && godef="--go-fallback /tmp/netsanitizer-go-fd.sock --go-decrypt /etc/netsanitizer/go-decrypt.list"
 
     # 上游代理总开关：关闭时边缘必须直连回源，不能沿用残留的代理地址。
+    # 缺键按开启处理（与 Go 侧 getBool(..., true) 和设置页 default='1' 同口径），
+    # 否则老配置缺这个键时会出现“页面显示已启用、边缘实际只走直连”。
     config_get ups main upstream_proxy ''
-    config_get_bool upen main upstream_proxy_enable 0
+    config_get_bool upen main upstream_proxy_enable 1
     config_get_bool asd main app_scope_drop 1
     config_get_bool rjp main rust_jsonprune 1
     # 代理故障时回退直连（与 Go 的 upstream_fallback 同口径，默认开）：

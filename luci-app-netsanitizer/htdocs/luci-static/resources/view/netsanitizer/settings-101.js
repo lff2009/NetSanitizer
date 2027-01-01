@@ -639,12 +639,14 @@ return view.extend({
 		if (semKB > 512 || (semKB > 0 && semKB < 64))
 			uci.set('netsanitizer', 'main', 'semantic_max_kb', '512');
 
-		/* 上游代理总开关缺键时补写：老版本配置里没有 upstream_proxy_enable，
-		   页面按 default=1 渲染成勾选、后端按缺省判断，一旦两处默认不一致就会
-		   “显示已启用、实际只走直连”。这里把显示值落成显式 1，保存后即写入配置，
-		   取消勾选时 LuCI 会写 0，语义明确。 */
-		if (uci.get('netsanitizer', 'main', 'upstream_proxy_enable') === undefined)
-			uci.set('netsanitizer', 'main', 'upstream_proxy_enable', '1');
+		/* 上游代理总开关不再在页面初始化时 uci.set 预写。
+		   原因：uci.set 只写 changes，而 LuCI 的 uci.get(config, section) 会把
+		   changes 合并进 values 的同一对象（引用污染）。预写后 values 里凭空多出
+		   upstream_proxy_enable，而磁盘配置并没有这个键；一旦该控件在保存时取不到
+		   值走 remove 分支，就会 uci/delete 一个不存在的键，rpcd 直接返回
+		   “ubus code 4 未找到资源”，整页保存失败。
+		   现在依赖 option 的 default='1'（见 upstream_proxy_enable 定义），
+		   前端显示与后端缺省一致，保存时按勾选状态正常写入 0/1，不再产生幽灵删除。 */
 
 		var m, s, o, allOpts = [], optTab, activeTab = 'runtime';
 		/* 标题行兜底：某些 LuCI 版本 rawhtml 不生效，<h3> 会变成纯文本，这里用 name 反查标题 */
