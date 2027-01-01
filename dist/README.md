@@ -1,4 +1,4 @@
-# dist —— 安装包（x86_64 / aarch64_cortex-a53，Releases + 仓库同时提供）
+# dist —— 安装包（当前只提供 x86_64，Releases + 仓库同时提供）
 
 当前版本：**1.0.1-r232**
 
@@ -6,12 +6,9 @@
 | --- | --- | --- | --- | --- | --- |
 | `x86_64` | ipk（opkg） | `netsanitizer_1.0.1-r232_x86_64.ipk` | 46,939,406 B | `e6aba046fcefdfdd40a0e9e6da67094d5f69674bfde394d3147e9f46fb5e4471` | 无（opkg 默认不校验） |
 | `x86_64` | apk（apk-tools 3） | `netsanitizer-1.0.1-r232.apk` | 47,155,258 B | `c8eb7dc60fe312c2cb37995e2fc8eb8e93195c59cf6ee1daa2f59ad0f1f8102b` | 无 |
-| `aarch64_cortex-a53` | ipk（opkg） | `netsanitizer_1.0.1-r232_aarch64_cortex-a53.ipk` | 43,987,973 B | `cec6a514525508fd7c6fdda17dc6fa19d62c936190771f0c5161764e5de0940f` | 无（opkg 默认不校验） |
-| `aarch64_cortex-a53` | apk（apk-tools 3） | `netsanitizer-1.0.1-r232_aarch64.apk` | 44,169,904 B | `182df56c3549f35eb4fae67ad6c646fbc52d2894b41c82a202149d69dab4ca23` | 无 |
 
 - **x86_64**：x86 软路由 / 虚拟机（OpenWrt `x86/64`）。
-- **aarch64_cortex-a53**：ARM64 开发板，如 **NanoPi R2S**（Rockchip RK3328）、R4S / R5S 等 OpenWrt `rockchip/armv8` 子目标设备。换架构前先自查：`. /etc/openwrt_release && echo $DISTRIB_ARCH`。
-- aarch64 包内 19 个 ELF 全部为 aarch64 静态二进制（Go 11 + Rust 8），`control` 的 `Architecture` 为 `aarch64_cortex-a53`，apk 侧架构名 `aarch64`；与 x86_64 包同源同版本（同一份源码交叉编译）。
+- **aarch64_cortex-a53 暂缓发布**：上一版 r232 的 ARM64 包（ipk / apk）还有问题，已从 `dist/` 与 Releases 撤下，修好后重新发布。ARM64 的源码交叉编译流程不受影响，可按根目录 README「从源码构建」自行出包；换架构前先自查：`. /etc/openwrt_release && echo $DISTRIB_ARCH`。
 
 apk 按需求不签名，安装必须带 `--allow-untrusted`；`netsanitizer.rsa.pub` 只是历史签名包的公钥，当前包不使用。
 
@@ -45,17 +42,15 @@ apk 按需求不签名，安装必须带 `--allow-untrusted`；`netsanitizer.rsa
 ### opkg 系（OpenWrt 24.10 及更早版本）
 
 ```sh
-# 按设备架构选包：ARM64 开发板（NanoPi R2S 等）用 aarch64，x86 软路由用 x86_64
-opkg install netsanitizer_1.0.1-r232_aarch64_cortex-a53.ipk
-# opkg install netsanitizer_1.0.1-r232_x86_64.ipk
+# 当前只提供 x86_64 包（ARM64 包待修复后重新发布）
+opkg install netsanitizer_1.0.1-r232_x86_64.ipk
 /etc/init.d/netsanitizer start
 ```
 
 ### apk 系（OpenWrt 25.x / apk-tools 3）
 
 ```sh
-apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r232_aarch64.apk   # ARM64 开发板
-# apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r232.apk         # x86 软路由
+apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r232.apk           # x86 软路由
 /etc/init.d/netsanitizer start
 ```
 
@@ -70,14 +65,12 @@ apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r232_aarch
 ```sh
 sha256sum netsanitizer_1.0.1-r232_x86_64.ipk   # 同目录附 .sha256
 sha256sum netsanitizer-1.0.1-r232.apk
-sha256sum netsanitizer_1.0.1-r232_aarch64_cortex-a53.ipk
-sha256sum netsanitizer-1.0.1-r232_aarch64.apk
 ```
 
-ARM64 包可再自查架构（control 的 `Architecture` + data 内每个 ELF 的 `e_machine`）：
+aarch64 包恢复发布后，可再自查架构（control 的 `Architecture` + data 内每个 ELF 的 `e_machine`）：
 
 ```sh
-python3 tools/verify-ipk.py dist/netsanitizer_1.0.1-r232_aarch64_cortex-a53.ipk
+python3 tools/verify-ipk.py dist/netsanitizer_<版本>_aarch64_cortex-a53.ipk
 ```
 
 未签名包用 `apk verify` 会报 `UNTRUSTED signature`，属预期，不等于包损坏。

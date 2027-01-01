@@ -81,32 +81,30 @@ dist/                         x86_64 安装包（ipk + apk）与校验值
 
 ## 安装（安装包）
 
-仓库内 `dist/` 提供 **两种架构 × 两种包格式**，同架构内两种包内容完全一致（apk 由 ipk 的文件树和元数据转换而来，见 `tools/make-apk.py`）：
+仓库内 `dist/` 与 Releases **当前提供 x86_64 的 ipk 与 apk**，两种包内容一致（apk 由 ipk 的文件树和元数据转换而来，见 `tools/make-apk.py`）：
 
 | 架构（包架构名） | 格式 | 文件 | 大小 | SHA256 |
 | --- | --- | --- | --- | --- |
 | x86_64（`x86_64`） | ipk | `netsanitizer_1.0.1-r232_x86_64.ipk` | 46,939,406 B | `e6aba046…e4471` |
 | x86_64（`x86_64`） | apk | `netsanitizer-1.0.1-r232.apk` | 47,155,258 B | `c8eb7dc6…102b` |
-| aarch64（`aarch64_cortex-a53`） | ipk | `netsanitizer_1.0.1-r232_aarch64_cortex-a53.ipk` | 43,987,973 B | `cec6a514…940f` |
-| aarch64（`aarch64_cortex-a53`） | apk | `netsanitizer-1.0.1-r232_aarch64.apk` | 44,169,904 B | `182df56c…4ca23` |
+
+> **aarch64 包（`aarch64_cortex-a53` 的 ipk / apk）暂缓发布**：上一版 r232 的 ARM64 包还有问题，已从 `dist/` 和 Releases 撤下，修好后重新发布。ARM64 的源码交叉编译流程不受影响，仍按下文「从源码构建」自行出包。
 
 - **ipk** 用于 opkg 系（OpenWrt 24.10 及更早）；**apk** 用于 apk 系（OpenWrt 25.x / apk-tools 3）。两种包都未签名。
-- **选哪个架构**：`x86_64` 是软路由/虚拟机（OpenWrt `x86/64`）；`aarch64_cortex-a53` 是 ARM64 开发板，如 **NanoPi R2S**（Rockchip RK3328）、NanoPi R4S、R5S 等 OpenWrt `rockchip/armv8` 子目标设备。装错架构的包 opkg/apk 会直接报架构不匹配，不会装坏系统。查自己设备该用哪个：
+- **架构选择**：当前发布的包是 `x86_64`，用于软路由/虚拟机（OpenWrt `x86/64`）。ARM64 开发板（如 NanoPi R2S / R4S / R5S 等 `rockchip/armv8` 子目标）用 `aarch64_cortex-a53`，该包待修复后重新发布，也可按「从源码构建」自行交叉编译。装错架构的包 opkg/apk 会直接报架构不匹配，不会装坏系统。查自己设备该用哪个：
 
 ```sh
 . /etc/openwrt_release && echo $DISTRIB_ARCH   # 例如 x86_64 或 aarch64_cortex-a53
 ```
 
 ```sh
-# ipk（opkg），按你设备的架构选文件名
-opkg install netsanitizer_1.0.1-r232_aarch64_cortex-a53.ipk   # ARM64 开发板
+# ipk（opkg）
 opkg install netsanitizer_1.0.1-r232_x86_64.ipk               # x86 软路由
 /etc/init.d/netsanitizer start
 ```
 
 ```sh
 # apk（apk-tools 3）：本地单个包不在软件源索引里，装未签名包必须带 --allow-untrusted
-apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r232_aarch64.apk   # ARM64 开发板
 apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r232.apk           # x86 软路由
 /etc/init.d/netsanitizer start
 ```
@@ -348,6 +346,6 @@ adkilld              ->   /usr/bin/netsanitizerd        # 旧名兼容链
 
 ## 版本
 
-- 当前基线：**1.0.1-r232**（Go 主程序与 Rust 边缘同版本号；x86_64 与 aarch64_cortex-a53 两种架构的安装包见 `dist/` 与 Releases）
+- 当前基线：**1.0.1-r232**（Go 主程序与 Rust 边缘同版本号；x86_64 的 ipk/apk 见 `dist/` 与 Releases，aarch64 包待修复后恢复发布）
 - 包名、配置路径、二进制名统一使用 `netsanitizer` 前缀，不再保留旧名。
 
