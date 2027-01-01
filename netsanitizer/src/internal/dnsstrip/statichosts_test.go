@@ -65,6 +65,13 @@ func TestHostAnswerAAndAAAA(t *testing.T) {
 	if out[3]&0x0F != 0 || out[2]&0x80 == 0 {
 		t.Fatalf("rcode=%d 应为 NOERROR 且 QR=1", out[3]&0x0F)
 	}
+	// AA 必须置位：hosts 列表就是权威答案，客户端不该再向其它服务器重试。
+	if out[2]&0x04 == 0 {
+		t.Fatalf("AA 位未置位：flags=0x%02x", out[2])
+	}
+	if out[3]&0x80 == 0 {
+		t.Fatalf("RA 位未置位：flags=0x%02x", out[3])
+	}
 	if got := binary.BigEndian.Uint16(out[6:8]); got != 1 {
 		t.Fatalf("answer count=%d，A 记录应只有 1 条", got)
 	}

@@ -159,6 +159,10 @@ type CNAMEInfo struct {
 	offset   int64
 	lastSync time.Time
 	out      chan string
+	// stop 关闭时让当前 writer 退出。没有它，SetSharedPath 换路径会留下一个
+	// 永不退出的 goroutine 和一份永不关闭的文件句柄（窗口句柄/临时目录删不掉）。
+	stop chan struct{}
+	wg   sync.WaitGroup
 }
 
 func newCNAMEInfo() *CNAMEInfo { return &CNAMEInfo{m: map[string]cnameEntry{}} }
@@ -173,20 +177,44 @@ func (c *CNAMEInfo) SetSharedPath(path string) {
 		c.mu.Unlock()
 		return
 	}
+	if c.stop != nil {
+		// 先让旧 writer 收尾退出，再启新的：同一个 CNAMEInfo 只允许一个 writer。
+		close(c.stop)
+		c.stop = nil
+	}
+	// writer 不读 c 的字段，持锁等待不会死锁；等它真正 Close 文件后再换路径。
+	c.wg.Wait()
+	out := make(chan string, 1024)
+	stop := make(chan struct{})
 	c.path = path
 	c.offset = 0
-	c.out = make(chan string, 1024)
+	c.out = out
+	c.stop = stop
+	c.wg.Add(1)
 	c.mu.Unlock()
-	go c.writer()
+	go func() {
+		defer c.wg.Done()
+		c.writer(path, out, stop)
+	}()
+}
+
+// Close 停止 writer 并等它关掉文件句柄；服务退出时调用，避免句柄泄漏。
+func (c *CNAMEInfo) Close() {
+	c.mu.Lock()
+	if c.stop != nil {
+		close(c.stop)
+		c.stop = nil
+	}
+	c.path = ""
+	c.out = nil
+	c.mu.Unlock()
+	c.wg.Wait()
 }
 
 // writer 把观察到的别名批量追加到共享文件。每行一次 write 太频繁，
 // 用 bufio 每 500ms 刷一次；队列满时丢弃，避免 DNS 热路径被磁盘拖住。
-func (c *CNAMEInfo) writer() {
-	c.mu.RLock()
-	path := c.path
-	out := c.out
-	c.mu.RUnlock()
+// path/out/stop 由调用方传入：不读 c 的字段，避免重启 writer 时的数据竞争。
+func (c *CNAMEInfo) writer(path string, out <-chan string, stop <-chan struct{}) {
 	if path == "" || out == nil {
 		return
 	}
@@ -200,7 +228,15 @@ func (c *CNAMEInfo) writer() {
 	defer tick.Stop()
 	for {
 		select {
-		case line := <-out:
+		case <-stop:
+			_ = w.Flush()
+			return
+		case line, ok := <-out:
+			// channel 被关闭时 <-out 恒返回零值，不判 ok 会空转成死循环。
+			if !ok {
+				_ = w.Flush()
+				return
+			}
 			_, _ = w.WriteString(line)
 		case <-tick.C:
 			_ = w.Flush()
@@ -632,6 +668,9 @@ func (s *Server) SetStaticHosts(raw string) {
 }
 
 // staticLookup 返回该域名在 hosts 表里指定的地址；第二个返回值表示是否命中。
+//
+// 返回的是表内的 slice 本身（DNS 热路径上每次拷贝会多一次分配）。调用方只读：
+// SetStaticHosts 是整体替换 map，不会原地改写已发出的 slice。
 func (s *Server) staticLookup(name string) ([]net.IP, bool) {
 	s.staticMu.RLock()
 	defer s.staticMu.RUnlock()
@@ -687,7 +726,9 @@ func hostAnswer(req []byte, ips []net.IP, qtype uint16, ttl uint32) []byte {
 	}
 	out := make([]byte, 12, 12+(qend-12)+len(rrs))
 	copy(out[:2], req[:2])
-	out[2] = 0x81 // QR=1, RD=1
+	// QR=1（应答）+ AA=1（权威：这个地址就是配置里的最终答案，别再去问别人）
+	// + RD=1。AA 置位后客户端会按 TTL 缓存而不再向其它服务器重试。
+	out[2] = 0x85
 	out[3] = 0x80 // RA=1, RCODE=NOERROR
 	binary.BigEndian.PutUint16(out[4:6], 1)
 	binary.BigEndian.PutUint16(out[6:8], uint16(n))

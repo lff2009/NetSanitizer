@@ -753,7 +753,9 @@ dns_hosts_line() {
 	case "$item" in \#*) return 0 ;; esac
 	name=${item%%[ 	]*}
 	[ -n "$name" ] || return 0
-	case "$name" in *[!A-Za-z0-9._-]*) return 1 ;; esac
+	# 非法域名只跳过这一条、继续后面的条目。config_list_foreach 用 eval 调用
+	# 回调且不看返回值，这里固定 return 0，不依赖它“会不会中断”的实现细节。
+	case "$name" in *[!A-Za-z0-9._-]*) return 0 ;; esac
 	name=$(echo "$name" | sed 's/^\*\.//; s/^\.//; s/\.$//')
 	[ -n "$name" ] || return 0
 	rest=${item#"$name"}
@@ -766,21 +768,27 @@ dns_hosts_line() {
 }
 
 dns_hosts_write() {
-	local n legacy line
+	local n legacy line tmp new
 	config_load netsanitizer
 	dns_hosts_dir_ensure
+	# 临时文件名带 PID：start 与 reload 可能几乎同时跑（LuCI 保存后 procd
+	# 触发 reload，用户又点了重启），固定名会让两边互相覆盖。
+	tmp="$DNS_HOSTS_CONF.tmp.$$"
+	new="$DNS_HOSTS_CONF.new.$$"
+	# 上一次异常退出留下的固定名临时文件顺手清掉。
+	rm -f "$DNS_HOSTS_CONF.tmp" "$DNS_HOSTS_CONF.new" 2>/dev/null
 	{
 		echo "# NetSanitizer hosts 列表（设置页 → DNS）自动生成，手工修改不会保留。"
 		config_list_foreach main dns_static_hosts dns_hosts_line
-	} > "$DNS_HOSTS_CONF.tmp" 2>/dev/null
-	n=$(grep -c '^address=' "$DNS_HOSTS_CONF.tmp" 2>/dev/null)
+	} > "$tmp" 2>/dev/null
+	n=$(grep -c '^address=' "$tmp" 2>/dev/null)
 	case "$n" in ''|*[!0-9]*) n=0 ;; esac
 	if [ "$n" = "0" ]; then
 		# 兼容早期把整段写进 option 的配置。只有 list 一条都没产出时才走这里：
 		# list 已经写出条目时再 config_get 会把所有项拼成一串，第一条域名会被套上全部地址。
 		config_get legacy main dns_static_hosts ''
 		if [ -n "$legacy" ]; then
-			echo "$legacy" | while IFS= read -r line; do dns_hosts_line "$line"; done >> "$DNS_HOSTS_CONF.tmp"
+			echo "$legacy" | while IFS= read -r line; do dns_hosts_line "$line"; done >> "$tmp"
 		fi
 	fi
 	# dnsmasq 的 address= 按出现顺序匹配，不是最长优先：必须把更具体的域名写在前面，
@@ -795,10 +803,10 @@ dns_hosts_write() {
 				for (j = i + 1; j <= n; j++)
 					if (L[j] > L[i]) { t = L[i]; L[i] = L[j]; L[j] = t; t = S[i]; S[i] = S[j]; S[j] = t }
 			for (i = 1; i <= n; i++) print S[i]
-		}' "$DNS_HOSTS_CONF.tmp" > "$DNS_HOSTS_CONF.new" 2>/dev/null
-	[ -s "$DNS_HOSTS_CONF.new" ] || cp "$DNS_HOSTS_CONF.tmp" "$DNS_HOSTS_CONF.new"
-	rm -f "$DNS_HOSTS_CONF.tmp"
-	mv -f "$DNS_HOSTS_CONF.new" "$DNS_HOSTS_CONF"
+		}' "$tmp" > "$new" 2>/dev/null
+	[ -s "$new" ] || cp "$tmp" "$new"
+	rm -f "$tmp"
+	mv -f "$new" "$DNS_HOSTS_CONF"
 	chmod 644 "$DNS_HOSTS_CONF"
 }
 
@@ -822,16 +830,26 @@ dns_hosts_apply() {
 }
 
 dns_hosts_clear() {
-	local d
+	local d n
 	d=$(uci -q get dhcp.@dnsmasq[0].confdir 2>/dev/null)
 	[ -n "$d" ] || d=/etc/netsanitizer/dnsmasq.d
+	# 先数一遍条目：dnsmasq 已经把 address= 读进内存，只有 restart 才会真正
+	# 卸载（reload 只重读 hosts/resolv，conf-dir 与已加载的 address 不动）。
+	# 没有条目时只删文件 + reload 即可，避免无谓的全量重启。
+	n=$(grep -c '^address=' "$d/netsanitizer-hosts.conf" 2>/dev/null)
+	case "$n" in ''|*[!0-9]*) n=0 ;; esac
 	rm -f "$d/netsanitizer-hosts.conf" "$d/netsanitizer-hosts.conf.new" 2>/dev/null
 	if [ -f /etc/netsanitizer/dnsmasq.confdir-owned ]; then
 		uci -q delete dhcp.@dnsmasq[0].confdir
 		uci -q commit dhcp
 		rm -f /etc/netsanitizer/dnsmasq.confdir-owned
 	fi
-	( detach_procd_lock; sleep 1; /etc/init.d/dnsmasq reload >/dev/null 2>&1 ) &
+	if [ "$n" -gt 0 ]; then
+		log "dns hosts cleared: $n entries, restart dnsmasq to unload"
+		( detach_procd_lock; sleep 1; /etc/init.d/dnsmasq restart >/dev/null 2>&1 ) &
+	else
+		( detach_procd_lock; sleep 1; /etc/init.d/dnsmasq reload >/dev/null 2>&1 ) &
+	fi
 }
 
 start_instance() {
