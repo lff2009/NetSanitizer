@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=netsanitizer
 PKG_VERSION:=1.0.1
-PKG_RELEASE:=225
+PKG_RELEASE:=226
 
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=netsanitizer

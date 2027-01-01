@@ -3,14 +3,24 @@
 二进制安装包体积较大（ipk 约 45 MB、apk 约 45 MB），放在 git 树里会让每次 clone/push 都很重，也会让推送频繁被 GitHub 前端 502 打断，所以两种格式都挂在 **Releases** 页：
 
 - 发布页：https://github.com/lff2009/NetSanitizer/releases
-- 当前版本：**1.0.1-r225**
+- 当前版本：**1.0.1-r226**
 
 | 格式 | 文件 | 大小 | SHA256 | 签名 |
 | --- | --- | --- | --- | --- |
-| ipk（opkg） | `netsanitizer_1.0.1-r225_x86_64.ipk` | 46,982,922 B | `96786a6d5a5743e067db213031b5b3346752a9f5d4f3fca3b1f8bdc6eb5ec1ca` | 无（opkg 默认不校验） |
-| apk（apk-tools） | `netsanitizer-1.0.1-r225.apk` | 47,212,287 B | `4230e3664df3b9d6be48a5417bbb65f54b332a9f10841b67ecb7714fda65ab12` | 无 |
+| ipk（opkg） | `netsanitizer_1.0.1-r226_x86_64.ipk` | 46,987,193 B | `9b1c1c1a963b7c32a20e5fa578df189a81c2c7e10dcfe06bf6372967b74c71dc` | 无（opkg 默认不校验） |
+| apk（apk-tools） | `netsanitizer-1.0.1-r226.apk` | 47,218,771 B | `4f10fefd24a018d786e316b929a2cb33f836dc6558f54cab604c88a1b140d1f7` | 无 |
 
 本版 apk 按需求不再签名，安装时必须带 `--allow-untrusted`。`netsanitizer.rsa.pub` 只是历史上签名包的公钥，当前包不使用。
+
+## 本版变更（1.0.1-r226）
+
+- 修复插件助手浮动按钮在部分站点「完全不出现」：按钮此前只在脚本启动时挂到 `document.body` 一次，且用 `position: fixed` 定位。站点把 `transform`/`filter` 写到 `body` 或包裹容器上时，`position: fixed` 的包含块会变成那个祖先，按钮被「固定」到视口外；站点再换掉 `body` 时按钮还会被连带丢弃。
+- 现在助手脚本优先挂到 `documentElement`，每秒巡检一次：样式丢失就补注入、按钮被移除就重新挂载、选取框与面板丢失就重建；按钮矩形的宽高或位置异常时退化为 `position: absolute` 并按页面坐标手工定位。
+- 覆盖滚动、缩放、标签页切回，以及根节点 childList 变化（SPA 换壳），`MutationObserver` 只观察根节点，开销很小。
+- 实测：爱奇艺首页（Chrome 内核）按钮正常出现并可正常进入选取模式；手动移除按钮后 1 秒内自动恢复；给 `body` 加 `transform` 后按钮位置不再飘出视口；B 站、卡饭等站点无回归。
+- Rust 资产与 Go 内置脚本同文同步，`netsanitizer-edge` 与 `netsanitizerd` 均按本版重编，包内 Go 守护进程 `buildVersion=1.0.1-r226`。
+
+---
 
 ## 本版变更（1.0.1-r225）
 
@@ -32,14 +42,14 @@
 ### opkg 系（OpenWrt 24.10 及更早版本）
 
 ```sh
-opkg install netsanitizer_1.0.1-r224_x86_64.ipk
+opkg install netsanitizer_1.0.1-r226_x86_64.ipk
 /etc/init.d/netsanitizer start
 ```
 
 ### apk 系（OpenWrt 25.x / apk-tools 3）
 
 ```sh
-apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r224.apk
+apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r226.apk
 /etc/init.d/netsanitizer start
 ```
 
@@ -50,8 +60,8 @@ apk add --allow-untrusted --force-non-repository ./netsanitizer-1.0.1-r224.apk
 ## 校验
 
 ```sh
-sha256sum netsanitizer_1.0.1-r224_x86_64.ipk   # 应与上表一致（同目录附 .sha256）
-sha256sum netsanitizer-1.0.1-r224.apk
+sha256sum netsanitizer_1.0.1-r226_x86_64.ipk   # 应与上表一致（同目录附 .sha256）
+sha256sum netsanitizer-1.0.1-r226.apk
 ```
 
 未签名包用 `apk verify` 会报 `UNTRUSTED signature`，属预期，不等于包损坏。
