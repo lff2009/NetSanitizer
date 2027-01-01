@@ -4824,6 +4824,7 @@ type Status struct {
 	DNSStripped         uint64            `json:"dns_ech_stripped"`
 	DNSAltSvc           uint64            `json:"dns_alt_svc_stripped"`
 	DNSCacheHits        uint64            `json:"dns_cache_hits"`
+	DNSStaticHits       uint64            `json:"dns_static_hits"`
 	DNSCacheMiss        uint64            `json:"dns_cache_misses"`
 	DNSCacheCoalesced   uint64            `json:"dns_cache_coalesced"`
 	DNSCacheRate        float64           `json:"dns_cache_hit_rate"`
@@ -5444,6 +5445,7 @@ func (s *Server) Status() Status {
 		DNSStripped:              s.dnsStripped(),
 		DNSAltSvc:                s.dnsAltSvcStripped(),
 		DNSCacheHits:             s.dnsCacheHits(),
+		DNSStaticHits:            s.dnsStaticHits(),
 		DNSCacheMiss:             s.dnsCacheMisses(),
 		DNSCacheCoalesced:        s.dnsCacheCoalesced(),
 		DNSCacheRate:             s.dnsCacheRate(),
@@ -5744,6 +5746,14 @@ func (s *Server) dnsCacheHits() uint64 {
 		return 0
 	}
 	return s.dns.CacheHits.Load()
+}
+
+// dnsStaticHits 统计设置页 hosts 列表直接应答的次数。
+func (s *Server) dnsStaticHits() uint64 {
+	if s.dns == nil {
+		return 0
+	}
+	return s.dns.StaticHits.Load()
 }
 
 // dnsBlockCount 统计 DNS 前置阻断总数（纯域名规则 + DoH 端点）。

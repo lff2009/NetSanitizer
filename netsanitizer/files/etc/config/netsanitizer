@@ -73,6 +73,10 @@ config netsanitizer 'main'
 	option dns_cache_ipv6 '1'
 	option doh_block '1'
 	option doh_hosts ''
+	# 设置页 hosts 列表：每条「域名 地址」，地址可多个（空格/逗号分隔，支持 IPv6）。
+	# 域名按后缀匹配（填 github.com 同时覆盖 api.github.com），最长后缀优先；
+	# 命中后由 dnsmasq 直接应答，不查询上游。留空或删掉该 list 即关闭。
+	list dns_static_hosts ''
 	# 浏览器没拿到 ECHConfig 时会发 GREASE ECH（结构合法但未加密 SNI），
 	# 这些站点按普通 TLS 解密，不能当真实 ECH 直通。逗号分隔，后缀匹配。
 	option ech_grease_sites ''

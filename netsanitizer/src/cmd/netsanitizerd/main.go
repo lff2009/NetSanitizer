@@ -520,6 +520,10 @@ func main() {
 		if cfg.DNSRaceHosts != "" {
 			dnsSrv.SetRace(cfg.DNSRaceHosts, cfg.DNSRaceValidate, cfg.DNSRaceWindowMS, cfg.DNSRaceDoH)
 		}
+		// 设置页 hosts 列表：手工把域名钉到指定地址，命中即本地应答。
+		if cfg.DNSStaticHosts != "" {
+			dnsSrv.SetStaticHosts(cfg.DNSStaticHosts)
+		}
 		if cfg.SecurityEnabled {
 			secCfg := dnssecurity.DefaultConfig()
 			secCfg.Mode = cfg.SecurityMode
@@ -1057,6 +1061,7 @@ func mergeStatus(self mitm.Status, selfPath string) mitm.Status {
 		semRecent = append(semRecent, o.SemRecent...)
 		out.DNSQueries += o.DNSQueries
 		out.DNSCacheHits += o.DNSCacheHits
+		out.DNSStaticHits += o.DNSStaticHits
 		out.DNSCacheMiss += o.DNSCacheMiss
 		out.DNSCacheCoalesced += o.DNSCacheCoalesced
 		out.DNSCacheCount += o.DNSCacheCount

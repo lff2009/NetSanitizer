@@ -32,6 +32,8 @@ const (
 	keyALPN   = 1 // SvcParamKey alpn
 	typeCNAME = 5
 	keyECH    = 5 // SvcParamKey ech
+	// staticHostTTL 是 hosts 列表应答的 TTL：短一点，改完地址客户端能尽快换过来。
+	staticHostTTL = 60
 )
 
 var errMalformed = errors.New("malformed dns message")
@@ -51,6 +53,8 @@ type Metrics struct {
 	CacheEntries    atomic.Int64
 	SecurityBlocked atomic.Uint64
 	RaceQueries     atomic.Uint64
+	// StaticHits 是命中设置页 hosts 列表、由本地直接应答的次数。
+	StaticHits atomic.Uint64
 }
 
 // Server 是极简 DNS 转发器（UDP + TCP），只做一件额外的事：剥掉 ech。
@@ -116,6 +120,13 @@ type Server struct {
 
 	// 把 dnsmasq 的 EDNS MAC 还原成 LAN 主机，仅用于日志/最近拦截展示。
 	clients *clientResolver
+
+	// staticHosts 是设置页里手工维护的 hosts 表：域名 → 固定地址，命中即本地
+	// 应答、不查上游也不写缓存（配置即真理）。staticOrder 按长度倒序，保证最长
+	// 后缀先匹配，避免 example.com 吃掉 api.sub.example.com 的更精确条目。
+	staticMu    sync.RWMutex
+	staticHosts map[string][]net.IP
+	staticOrder []string
 }
 
 type domainBlockLog struct {
@@ -398,7 +409,7 @@ func New(upstream string, logger *log.Logger, m *Metrics) *Server {
 	if len(ups) == 0 {
 		ups = autoUpstreams()
 	}
-	srv := &Server{upstreams: ups, baseUpstreams: append([]string{}, ups...), log: logger, m: m, echInfo: newECHInfo(), probing: map[string]chan struct{}{}, dohHosts: map[string]bool{}, cnameInfo: newCNAMEInfo(), cache: newDNSCache(2048, time.Hour), blockLog: map[string]*domainBlockLog{}, clients: newClientResolver(), canary: map[string]bool{}, flights: map[string]*dnsFlight{}}
+	srv := &Server{upstreams: ups, baseUpstreams: append([]string{}, ups...), log: logger, m: m, echInfo: newECHInfo(), probing: map[string]chan struct{}{}, dohHosts: map[string]bool{}, cnameInfo: newCNAMEInfo(), cache: newDNSCache(2048, time.Hour), blockLog: map[string]*domainBlockLog{}, clients: newClientResolver(), canary: map[string]bool{}, flights: map[string]*dnsFlight{}, staticHosts: map[string][]net.IP{}}
 	srv.cacheOn.Store(true)
 	srv.cacheIPv6.Store(true)
 	srv.parallel.Store(true)
@@ -569,6 +580,120 @@ func (s *Server) raceMatch(name string) bool {
 		}
 	}
 	return false
+}
+
+// SetStaticHosts 配置设置页里的 hosts 列表。
+// raw 每行「域名 地址」（地址可多个，用空白/逗号/分号/等号分隔，也接受 # 注释行）；
+// 域名按后缀匹配（填 github.com 同时覆盖 api.github.com、codeload.github.com），
+// 最长后缀优先。命中后在 DNS 层直接应答，不查上游、不写缓存。
+func (s *Server) SetStaticHosts(raw string) {
+	hosts := map[string][]net.IP{}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.FieldsFunc(line, func(r rune) bool {
+			return r == ' ' || r == '\t' || r == ',' || r == ';' || r == '='
+		})
+		if len(fields) < 2 {
+			continue
+		}
+		h := strings.ToLower(strings.TrimSpace(fields[0]))
+		h = strings.TrimPrefix(h, "*.")
+		h = strings.TrimPrefix(h, ".")
+		h = strings.TrimSuffix(h, ".")
+		if h == "" || strings.ContainsAny(h, "/^|#") {
+			continue
+		}
+		var ips []net.IP
+		for _, f := range fields[1:] {
+			if ip := net.ParseIP(strings.TrimSpace(f)); ip != nil {
+				ips = append(ips, ip)
+			}
+		}
+		if len(ips) == 0 {
+			continue
+		}
+		hosts[h] = append(hosts[h], ips...)
+	}
+	order := make([]string, 0, len(hosts))
+	for h := range hosts {
+		order = append(order, h)
+	}
+	sort.Slice(order, func(i, j int) bool { return len(order[i]) > len(order[j]) })
+	s.staticMu.Lock()
+	s.staticHosts = hosts
+	s.staticOrder = order
+	s.staticMu.Unlock()
+	if s.log != nil {
+		s.log.Printf("dns static hosts: %d entries", len(hosts))
+	}
+}
+
+// staticLookup 返回该域名在 hosts 表里指定的地址；第二个返回值表示是否命中。
+func (s *Server) staticLookup(name string) ([]net.IP, bool) {
+	s.staticMu.RLock()
+	defer s.staticMu.RUnlock()
+	if len(s.staticOrder) == 0 {
+		return nil, false
+	}
+	name = strings.ToLower(strings.TrimSuffix(name, "."))
+	for _, h := range s.staticOrder {
+		if name == h || strings.HasSuffix(name, "."+h) {
+			return s.staticHosts[h], true
+		}
+	}
+	return nil, false
+}
+
+// hostAnswer 用 hosts 表里的地址直接构造 A/AAAA 应答（NOERROR + 指定 RR）；
+// 该类型没有对应地址时返回不含答案的空应答，绝不放行到上游。
+func hostAnswer(req []byte, ips []net.IP, qtype uint16, ttl uint32) []byte {
+	if len(req) < 12 || binary.BigEndian.Uint16(req[4:6]) == 0 {
+		return nil
+	}
+	qend, err := skipName(req, 12)
+	if err != nil || qend+4 > len(req) {
+		return nil
+	}
+	qend += 4
+	var rrs []byte
+	n := 0
+	for _, ip := range ips {
+		var rd []byte
+		switch qtype {
+		case typeA:
+			if v4 := ip.To4(); v4 != nil {
+				rd = v4
+			}
+		case typeAAAA:
+			if ip.To4() == nil {
+				rd = ip.To16()
+			}
+		}
+		if rd == nil {
+			continue
+		}
+		rr := make([]byte, 12)
+		rr[0], rr[1] = 0xC0, 0x0C // 名字指向问题段的域名
+		binary.BigEndian.PutUint16(rr[2:4], qtype)
+		binary.BigEndian.PutUint16(rr[4:6], 1) // IN
+		binary.BigEndian.PutUint32(rr[6:10], ttl)
+		binary.BigEndian.PutUint16(rr[10:12], uint16(len(rd)))
+		rrs = append(rrs, rr...)
+		rrs = append(rrs, rd...)
+		n++
+	}
+	out := make([]byte, 12, 12+(qend-12)+len(rrs))
+	copy(out[:2], req[:2])
+	out[2] = 0x81 // QR=1, RD=1
+	out[3] = 0x80 // RA=1, RCODE=NOERROR
+	binary.BigEndian.PutUint16(out[4:6], 1)
+	binary.BigEndian.PutUint16(out[6:8], uint16(n))
+	out = append(out, req[12:qend]...)
+	out = append(out, rrs...)
+	return out
 }
 
 // SetIPv6 开启/关闭 IPv6 DNS。
@@ -808,6 +933,17 @@ func (s *Server) handle(req []byte, client string) ([]byte, error) {
 				}
 			} else {
 				return nxdomain(req), nil
+			}
+		}
+	}
+	// 设置页 hosts 列表：钉住指定域名（如 github.com → 指定可达服务器）。
+	// 放在安全观察与广告域名拦截之后，避免用 hosts 绕开已经生效的拦截；
+	// 命中就直接本地应答，既不问上游也不写缓存。
+	if ok && (qtype == typeA || qtype == typeAAAA) {
+		if ips, hit := s.staticLookup(name); hit {
+			if out := hostAnswer(req, ips, qtype, staticHostTTL); out != nil {
+				s.m.StaticHits.Add(1)
+				return out, nil
 			}
 		}
 	}

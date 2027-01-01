@@ -179,7 +179,10 @@ def main():
 
             with tarfile.open(fileobj=io.BytesIO(data_bytes), mode="r:gz") as dtar:
                 # 保持 ./ 前缀无关：解到 tree 顶层
-                dtar.extractall(tree, filter="data")
+                # 包内 /usr/bin/netsanitizerd-full 是指向绝对路径的符号链接，
+                # Python 3.12+ 的 filter="data" 会以 AbsoluteLinkError 拒绝，故用 fully_trusted
+                # （输入是我们自己刚打出来的 ipk，内容可信）
+                dtar.extractall(tree, filter="fully_trusted")
             post = os.path.join(tree, ".post-install")
             with open(post, "w", encoding="utf-8", newline="\n") as f:
                 f.write(apk_post_install(postinst))

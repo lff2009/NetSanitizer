@@ -12,4 +12,6 @@ Thumbs.db
 # 安装包体积大，走 GitHub Releases，不进 git 树
 dist/*.ipk
 dist/*.apk
+# 打包中间产物（编译出的守护进程等）
+dist/build/
 

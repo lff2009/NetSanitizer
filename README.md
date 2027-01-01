@@ -68,6 +68,15 @@ dist/                         x86_64 安装包（ipk + apk）与校验值
 
 实测（国内网络）：`gist.github.com` 的 A 记录被明文上游一致答成 `203.98.7.65`、AAAA 被多上游一致答成 `2001::1`，DoH 终裁纠正为 `20.247.166.64`；`github.com` 首页经插件代理打开由 17–19s 降到 1.1s（同时修复了 20s 等响应头超时被误判成拨号失败、跳过 h2→h1 降级重试的问题，现超时上限 30s 可配）。
 
+## 静态 hosts 列表（指定域名指向的地址）
+
+设置页「DNS」分页提供 `dns_static_hosts`：一条一项，格式 `域名 地址`，一个域名可写多个地址（空格或逗号分隔，支持 IPv6）。
+
+- **生效位置在 dnsmasq**：客户端查询走的是 dnsmasq，而 dnsmasq 同时挂着 Go(15353) 与 Rust(15355) 两个过滤上游、谁先答用谁。只在上游里实现会“时灵时不灵”，所以插件把列表写成 dnsmasq 的 `address=/域名/地址`（`/etc/netsanitizer/dnsmasq.d/`，不覆盖任何既有配置），由 dnsmasq 直接应答。
+- **后缀匹配**：填 `github.com` 同时覆盖 `api.github.com`、`codeload.github.com` 等子域；写得更具体的域名（如 `api.github.com`）优先，同名多地址会一起下发由客户端按顺序尝试。
+- **保存即生效**：保存后重写配置并重启 dnsmasq（约 1~2 秒解析中断）。dnsmasq 的 SIGHUP 不重读 conf-dir，也不会清掉已缓存的旧地址，因此不能用 reload。
+- **实测（国内网络，路由侧 curl 各 3 次）**：`github.com` 单地址成功率 `20.205.243.166` 2/3（0.6~0.7s）、`20.247.166.64` 3/3（0.7~2.9s）、`140.82.113.3` 3/3（2.4~5.5s）、`20.201.28.151` 0/3、`4.237.22.38` 0/3。三者同时下发给客户端后，客户端侧 `curl https://github.com` 3/3 成功、0.3~1.0s。
+
 ## 安装（x86_64 安装包）
 
 仓库内 `dist/` 同时提供两种包格式，内容完全一致（apk 由 ipk 的文件树和元数据转换而来，见 `tools/make-apk.py`）：
@@ -141,6 +150,7 @@ python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r226
 | `dns_race_validate` | `1` | 丢弃含私有/回环/保留/隧道地址（含 Teredo `2001::/32`、6to4）或被拨号证伪的应答。 |
 | `dns_race_window` | `900` | 等票窗口（毫秒），两票一致立即返回。 |
 | `dns_race_doh` | `https://dns.alidns.com/dns-query,https://doh.pub/dns-query` | 可信校验通道，终裁用；留空则只按明文票数决定。 |
+| `dns_static_hosts` | 空 | 静态 hosts 列表（uci list，一条 `域名 地址`），由 dnsmasq 直接应答；域名后缀匹配，可填多个地址。留空即关闭。 |
 
 ## 安全与隐私
 

@@ -718,6 +718,122 @@ dns_redirect_schedule() {
 	) &
 }
 
+# ---- hosts 列表：设置页 DNS 页手工维护的「域名 地址」，由 dnsmasq 直接应答 ----
+# 为什么落在 dnsmasq：客户端只认 dnsmasq（53），而 dnsmasq 同时挂着 Go(15353) 与
+# Rust(15355) 两个过滤上游，谁先答就用谁；只在其中一个上游里实现会出现“时灵时不灵”。
+# 做法：往 dnsmasq 的 conf-dir 写本插件自己的 address= 文件，不改动任何既有条目。
+DNS_HOSTS_DIR=/etc/netsanitizer/dnsmasq.d
+DNS_HOSTS_CONF="$DNS_HOSTS_DIR/netsanitizer-hosts.conf"
+
+# dns_hosts_dir_ensure 找到/准备 dnsmasq 的 conf-dir。
+# 用户已经配了 confdir 就借用（只写自己的文件）；否则用插件自己的目录，
+# 并用标记文件记住“这个 confdir 是本插件设的”，停止时再删掉。
+dns_hosts_dir_ensure() {
+	local cur
+	cur=$(uci -q get dhcp.@dnsmasq[0].confdir 2>/dev/null)
+	if [ -n "$cur" ]; then
+		DNS_HOSTS_DIR="$cur"
+	else
+		DNS_HOSTS_DIR=/etc/netsanitizer/dnsmasq.d
+		: > /etc/netsanitizer/dnsmasq.confdir-owned
+		uci -q set dhcp.@dnsmasq[0].confdir="$DNS_HOSTS_DIR"
+		uci -q commit dhcp
+	fi
+	mkdir -p "$DNS_HOSTS_DIR"
+	DNS_HOSTS_CONF="$DNS_HOSTS_DIR/netsanitizer-hosts.conf"
+}
+
+# dns_hosts_line 由 config_list_foreach 逐条回调，参数是一条「域名 地址[ 地址…]」。
+# 输出 dnsmasq 的 address=/域名/地址：dnsmasq 的 domain 形式天然覆盖子域，
+# 与设置页说明的“后缀匹配”一致。
+dns_hosts_line() {
+	local item name rest tok
+	item="$1"
+	[ -n "$item" ] || return 0
+	case "$item" in \#*) return 0 ;; esac
+	name=${item%%[ 	]*}
+	[ -n "$name" ] || return 0
+	case "$name" in *[!A-Za-z0-9._-]*) return 1 ;; esac
+	name=$(echo "$name" | sed 's/^\*\.//; s/^\.//; s/\.$//')
+	[ -n "$name" ] || return 0
+	rest=${item#"$name"}
+	for tok in $rest; do
+		tok=$(echo "$tok" | tr -d ';,')
+		case "$tok" in ''|*[!0-9A-Fa-f:.]*) continue ;; esac
+		echo "address=/$name/$tok"
+	done
+	return 0
+}
+
+dns_hosts_write() {
+	local n legacy line
+	config_load netsanitizer
+	dns_hosts_dir_ensure
+	{
+		echo "# NetSanitizer hosts 列表（设置页 → DNS）自动生成，手工修改不会保留。"
+		config_list_foreach main dns_static_hosts dns_hosts_line
+	} > "$DNS_HOSTS_CONF.tmp" 2>/dev/null
+	n=$(grep -c '^address=' "$DNS_HOSTS_CONF.tmp" 2>/dev/null)
+	case "$n" in ''|*[!0-9]*) n=0 ;; esac
+	if [ "$n" = "0" ]; then
+		# 兼容早期把整段写进 option 的配置。只有 list 一条都没产出时才走这里：
+		# list 已经写出条目时再 config_get 会把所有项拼成一串，第一条域名会被套上全部地址。
+		config_get legacy main dns_static_hosts ''
+		if [ -n "$legacy" ]; then
+			echo "$legacy" | while IFS= read -r line; do dns_hosts_line "$line"; done >> "$DNS_HOSTS_CONF.tmp"
+		fi
+	fi
+	# dnsmasq 的 address= 按出现顺序匹配，不是最长优先：必须把更具体的域名写在前面，
+	# 否则 api.github.com 会先吃到 github.com 的条目。同一域名的多条地址要保留用户
+	# 书写顺序（第一条最先应答），所以这里只做“域名长度降序”的稳定排序。
+	awk -F'/' '
+		/^address=/ { n++; L[n] = length($2); S[n] = $0; next }
+		{ other = other $0 "\n" }
+		END {
+			printf "%s", other
+			for (i = 1; i <= n; i++)
+				for (j = i + 1; j <= n; j++)
+					if (L[j] > L[i]) { t = L[i]; L[i] = L[j]; L[j] = t; t = S[i]; S[i] = S[j]; S[j] = t }
+			for (i = 1; i <= n; i++) print S[i]
+		}' "$DNS_HOSTS_CONF.tmp" > "$DNS_HOSTS_CONF.new" 2>/dev/null
+	[ -s "$DNS_HOSTS_CONF.new" ] || cp "$DNS_HOSTS_CONF.tmp" "$DNS_HOSTS_CONF.new"
+	rm -f "$DNS_HOSTS_CONF.tmp"
+	mv -f "$DNS_HOSTS_CONF.new" "$DNS_HOSTS_CONF"
+	chmod 644 "$DNS_HOSTS_CONF"
+}
+
+# dns_hosts_apply 生成配置并在内容变化时热载 dnsmasq（不断线）。
+dns_hosts_apply() {
+	local before after
+	before=$(md5sum "$DNS_HOSTS_CONF" 2>/dev/null | cut -d' ' -f1)
+	dns_hosts_write
+	after=$(md5sum "$DNS_HOSTS_CONF" 2>/dev/null | cut -d' ' -f1)
+	if [ -n "$before" ] && [ "$before" = "$after" ]; then
+		log "dns hosts unchanged ($DNS_HOSTS_CONF)"
+		return 0
+	fi
+	local n
+	n=$(grep -c '^address=' "$DNS_HOSTS_CONF" 2>/dev/null)
+	case "$n" in ''|*[!0-9]*) n=0 ;; esac
+	log "dns hosts applied: $n entries -> $DNS_HOSTS_CONF"
+	# dnsmasq 的 SIGHUP（reload）只重读 hosts/resolv，不重读 conf-dir，也不会带回
+	# 已缓存的旧地址；要让新增/修改的 address 立刻生效只能重启 dnsmasq（约 1~2 秒）。
+	( detach_procd_lock; sleep 1; /etc/init.d/dnsmasq restart >/dev/null 2>&1 ) &
+}
+
+dns_hosts_clear() {
+	local d
+	d=$(uci -q get dhcp.@dnsmasq[0].confdir 2>/dev/null)
+	[ -n "$d" ] || d=/etc/netsanitizer/dnsmasq.d
+	rm -f "$d/netsanitizer-hosts.conf" "$d/netsanitizer-hosts.conf.new" 2>/dev/null
+	if [ -f /etc/netsanitizer/dnsmasq.confdir-owned ]; then
+		uci -q delete dhcp.@dnsmasq[0].confdir
+		uci -q commit dhcp
+		rm -f /etc/netsanitizer/dnsmasq.confdir-owned
+	fi
+	( detach_procd_lock; sleep 1; /etc/init.d/dnsmasq reload >/dev/null 2>&1 ) &
+}
+
 start_instance() {
 	local port="$1" idx="$2" total="$3" dnsflag="$4" h3="" goact="" gofd="" emode
 	[ "$idx" = "0" ] && h3="$H3_ARGS"
@@ -1350,6 +1466,8 @@ start_service() {
 	( detach_procd_lock; sleep 20; [ -x /usr/bin/netsanitizer-rules-audit ] && /usr/bin/netsanitizer-rules-audit -dir /etc/netsanitizer/rules.d -log /var/log/netsanitizer.log -stats '/etc/netsanitizer/stats-*.json' -out /tmp/netsanitizer-rules-audit.json >/tmp/netsanitizer-rules-audit.log 2>&1 ) &
 
 	dns_redirect_schedule
+	# hosts 列表：写到 dnsmasq 的 conf-dir，让它比两个过滤上游更早答完。
+	dns_hosts_apply
 }
 
 stop_service() {
@@ -1376,6 +1494,8 @@ stop_service() {
 	else
 		dns_redirect_restore
 	fi
+	# hosts 列表是本插件写进 dnsmasq 的文件，停止时一并撤掉，避免残留生效。
+	dns_hosts_clear
 	remove_firewall
 	nft delete table inet netsanitizer_edge_dns 2>/dev/null
 	nft delete table inet netsanitizer_guard 2>/dev/null
@@ -1436,6 +1556,9 @@ reload_service() {	# uci commit netsanitizer 触发的 reload 走热载而非 st
 		return 0
 	fi
 	ubus call netsanitizer reload >/dev/null 2>&1
+	# hosts 列表改完不需要重启全量服务：重写 dnsmasq 的 address= 文件并热载即可，
+	# 否则用户改完只会看到“保存了但解析没变”。
+	dns_hosts_apply
 }
 
 service_triggers() {

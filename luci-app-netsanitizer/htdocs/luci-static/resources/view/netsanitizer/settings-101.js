@@ -1027,6 +1027,12 @@ return view.extend({
 		o.default = '1';
 		o.description = _('同时向上游列表里的所有服务器发起查询，取最先返回的有效应答；关闭后按列表顺序逐个回退，适合排查某个上游异常。');
 
+		/* 用列表控件（uci list）保存：一条一项，才不会因为多行 option 被截断只生效第一行 */
+		o = optTab(form.DynamicList, 'dns_static_hosts', _('Hosts 列表（指定域名指向的服务器）'));
+		o.placeholder = 'github.com 20.205.243.166';
+		o.description = _('一条一项，格式“域名 地址”，一个域名可写多个地址（空格或逗号分隔，支持 IPv6），会一起下发给客户端由客户端按顺序尝试。域名按后缀匹配：填 github.com 会同时覆盖 api.github.com、codeload.github.com 等子域，写得更具体的域名（如 api.github.com）优先。命中的域名由路由器直接应答，不查询上游、不受上游污染影响。保存后会自动重启 dnsmasq（约 1~2 秒解析中断）才会生效。留空则关闭。');
+		o.rmempty = true;
+
 		o = optTab(form.TextValue, 'dns_race_hosts', _('并发校验 host 列表（防污染）'));
 		o.rows = 5;
 		o.placeholder = 'github.com\ngoogle.com\n*.twitter.com';

@@ -50,6 +50,9 @@ type Runtime struct {
 	// DNSRaceDoH 是可信校验通道（RFC 8484 DoH，https 地址，逗号分隔）。
 	// 明文票只负责快，DoH 票负责准：国内上游常两家一起投毒，光靠票数不够。
 	DNSRaceDoH string
+	// DNSStaticHosts 是设置页里手工维护的 hosts 列表，每行「域名 地址」，
+	// 命中后直接按该地址应答、不再问上游（用于把 github 这类站点钉到指定服务器）。
+	DNSStaticHosts string
 	DNSPrefilter           bool
 	DNSPrefilterAggressive bool
 	DoHBlock               bool
@@ -368,8 +371,10 @@ func parse(path string) ([]section, error) {
 			}
 			key := fields[1]
 			val := unquote(strings.Join(fields[2:], " "))
+			// 用换行拼接：list 项本身可能带空格（如 hosts 列表的「域名 地址」），
+			// 按换行分隔才能区分每一条；读取侧统一用 strings.Fields 兼容两种分隔。
 			if old := cur.opts[key]; old != "" {
-				cur.opts[key] = old + " " + val
+				cur.opts[key] = old + "\n" + val
 			} else {
 				cur.opts[key] = val
 			}
@@ -521,6 +526,7 @@ func Load(path string) (*Runtime, error) {
 		DNSRaceValidate:          getBool(main, "dns_race_validate", true),
 		DNSRaceWindowMS:          getInt(main, "dns_race_window", 900),
 		DNSRaceDoH:               get(main, "dns_race_doh", "https://dns.alidns.com/dns-query,https://doh.pub/dns-query"),
+		DNSStaticHosts:           get(main, "dns_static_hosts", ""),
 		DNSPrefilter:             getBool(main, "dns_prefilter", false),
 		DNSPrefilterAggressive:   getBool(main, "dns_prefilter_aggressive", false),
 		DoHBlock:                 getBool(main, "doh_block", true),

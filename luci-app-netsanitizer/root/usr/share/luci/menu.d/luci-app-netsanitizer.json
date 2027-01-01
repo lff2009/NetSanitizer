@@ -21,7 +21,7 @@
 		"action": {
 			"type": "view",
 			"path": "netsanitizer/settings-101",
-			"version": "116-202612312245"
+			"version": "117-202701010945"
 		}
 	},
 	"admin/services/netsanitizer/pageguard-100": {
