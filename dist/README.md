@@ -4,8 +4,10 @@
 
 | 架构 | 格式 | 文件 | 大小 | SHA256 | 签名 |
 | --- | --- | --- | --- | --- | --- |
-| `x86_64` | ipk（opkg） | `netsanitizer_1.0.1-r232_x86_64.ipk` | 46,939,406 B | `e6aba046fcefdfdd40a0e9e6da67094d5f69674bfde394d3147e9f46fb5e4471` | 无（opkg 默认不校验） |
-| `x86_64` | apk（apk-tools 3） | `netsanitizer-1.0.1-r232.apk` | 47,155,258 B | `c8eb7dc60fe312c2cb37995e2fc8eb8e93195c59cf6ee1daa2f59ad0f1f8102b` | 无 |
+| `x86_64` | ipk（opkg） | `netsanitizer_1.0.1-r232_x86_64.ipk` | 46,940,121 B | `7be725a3f1fcf134a6a462ed7559c93f1eaf492d8adadd5671d1540fcb6b7791` | 无（opkg 默认不校验） |
+| `x86_64` | apk（apk-tools 3） | `netsanitizer-1.0.1-r232.apk` | 47,155,223 B | `a1a6ccbfb7b301710f01702bd9e30d00a476fddd3dd7449bc226689f0a04d3f6` | 无 |
+
+> 2027-01-02 重打：这两个包已包含「设置页保存报 `uci/delete` 未找到资源」的修复（去掉 `upstream_proxy_enable` 的初始化预写，边缘脚本缺省改为开启）。旧 SHA 的 r232 包仍会复现该报错，请勿使用。
 
 - **x86_64**：x86 软路由 / 虚拟机（OpenWrt `x86/64`）。
 - **aarch64_cortex-a53 暂缓发布**：上一版 r232 的 ARM64 包（ipk / apk）还有问题，已从 `dist/` 与 Releases 撤下，修好后重新发布。ARM64 的源码交叉编译流程不受影响，可按根目录 README「从源码构建」自行出包；换架构前先自查：`. /etc/openwrt_release && echo $DISTRIB_ARCH`。

@@ -85,8 +85,10 @@ dist/                         x86_64 安装包（ipk + apk）与校验值
 
 | 架构（包架构名） | 格式 | 文件 | 大小 | SHA256 |
 | --- | --- | --- | --- | --- |
-| x86_64（`x86_64`） | ipk | `netsanitizer_1.0.1-r232_x86_64.ipk` | 46,939,406 B | `e6aba046…e4471` |
-| x86_64（`x86_64`） | apk | `netsanitizer-1.0.1-r232.apk` | 47,155,258 B | `c8eb7dc6…102b` |
+| x86_64（`x86_64`） | ipk | `netsanitizer_1.0.1-r232_x86_64.ipk` | 46,940,121 B | `7be725a3…b7791` |
+| x86_64（`x86_64`） | apk | `netsanitizer-1.0.1-r232.apk` | 47,155,223 B | `a1a6ccbf…04d3f6` |
+
+> **r232 的 x86_64 包已于 2027-01-02 重打**：修掉「设置页点保存 → RPC call to uci/delete failed with ubus code 4: 未找到资源」整页保存失败（根因是给 `upstream_proxy_enable` 做初始化预写污染了 LuCI 的值快照），并把边缘脚本里该开关的缺省值对齐成「开启」。请用上表这版包，旧 SHA 的包请勿使用。
 
 > **aarch64 包（`aarch64_cortex-a53` 的 ipk / apk）暂缓发布**：上一版 r232 的 ARM64 包还有问题，已从 `dist/` 和 Releases 撤下，修好后重新发布。ARM64 的源码交叉编译流程不受影响，仍按下文「从源码构建」自行出包。
 
