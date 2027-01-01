@@ -24,6 +24,10 @@ const (
 	siteHelloFailTrip = 3
 	site5xxTrip       = 3
 	siteAbortTrip     = 8
+	// siteUpstreamTrip 统计「已建连但回源拿不到响应」的次数：上游头超时、
+	// 拨号失败、回源 EOF 等。这类故障与规则判定无关，MITM 再试也是同样结果，
+	// 只有改成直连（不解密）才能让站点恢复；阈值取 3，避免一次抖动就直通。
+	siteUpstreamTrip = 3
 	site5xxRateTrip   = 30 // 百分比
 	siteAbortRateTrip = 60
 	// 比率判定必须建立在足够的请求样本上。旧实现按连接计数、按请求记
@@ -45,6 +49,10 @@ type siteWindow struct {
 	// 这类中断是证书固定最隐蔽的形态（错误文本与普通取消无法区分），
 	// 单列计数并用更保守的门槛，避免把浏览器取消导航误判成站点不兼容。
 	Hello uint64
+	// Upstream 统计「回源侧失败」（等响应头超时、拨号失败、回源 IO 错误）。
+	// 这类失败与客户端无关，MITM 下每个请求都会重复，必须能触发直通，
+	// 否则站点会一直停在「上游连接失败」的诊断页上。
+	Upstream uint64
 }
 
 func (w *siteWindow) reset(now time.Time) {
@@ -55,6 +63,7 @@ func (w *siteWindow) reset(now time.Time) {
 	w.Status4 = 0
 	w.Status5 = 0
 	w.Hello = 0
+	w.Upstream = 0
 }
 
 // noteSiteAttempt 在每个被解密的 HTTP 请求进入时调用。它按请求计数，不能
@@ -105,6 +114,8 @@ func (s *Server) noteSiteFailure(host, kind string) {
 		w.Status4++
 	case "5xx":
 		w.Status5++
+	case "upstream":
+		w.Upstream++
 	}
 	reason := ""
 	// TLS 握手失败发生在任何 HTTP 请求之前，此时 Total 可能为 0，不能再用
@@ -121,8 +132,27 @@ func (s *Server) noteSiteFailure(host, kind string) {
 		reason = "5xx"
 	case w.Total > 0 && w.Abort >= siteAbortTrip && w.Total >= siteRateMinRequests && rate(w.Abort, w.Total) >= siteAbortRateTrip:
 		reason = "client-abort"
+	case w.Upstream >= siteUpstreamTrip:
+		// 回源侧连续失败与客户端行为无关：不受 Total/比率门槛限制，
+		// 否则一个只加载少量资源的页面永远凑不到样本数。
+		reason = "upstream"
 	}
 	if reason != "" && now.After(w.Until) {
+		if reason == "upstream" {
+			// 回源失败绝不能学「直通」：直通是裸 TCP 直连，当出口到该站本来
+			// 就不通（github 这类）时代理才是唯一可用路径，学直通只会把用户
+			// 推进更长的连接超时。正确动作是把这次故障沉淀为「该站直连不可
+			// 用」，让后续连接优先走上游代理，由 dialUpstream 的兜底路径兑现。
+			w.Upstream = 0
+			s.watchdogEvents.Add(1)
+			s.siteWatchdogLast.Store(host + "|upstream|" + now.Format(time.RFC3339))
+			s.watchdogMu.Unlock()
+			if s.route != nil {
+				s.route.noteDirectDown(host)
+			}
+			s.log.Printf("site watchdog upstream-fail %s, prefer proxy for %s", host, directDownWindow)
+			return
+		}
 		tripLen := siteTripLen
 		// TLS 握手失败通常是证书固定/二次 TLS 这类确定性问题，先用较短
 		// 的 5 分钟直通，避免站点长时间空白页；到期自动重新尝试解密。

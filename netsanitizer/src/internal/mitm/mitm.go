@@ -30,6 +30,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/net/http2"
+
 	"github.com/netsanitizer/netsanitizer/internal/ca"
 	"github.com/netsanitizer/netsanitizer/internal/config"
 	crosspkg "github.com/netsanitizer/netsanitizer/internal/cross"
@@ -1283,6 +1285,16 @@ func newStdTransport(cfg *config.Runtime, h2 bool, mtls *mtlsStore, route *hostR
 			} else {
 				tr.Proxy = http.ProxyURL(u)
 			}
+		}
+	}
+	if h2 {
+		// 标准 Transport 的 h2 由 net/http 隐式配置，拿不到 Transport 句柄，
+		// 无法设置保活；这里显式配置一次，与 uTLS 路径同口径：
+		// 空闲 20s 就发 PING，5s 收不到 ACK 直接判死，避免复用到被源站
+		// 静默回收的连接（upstream_pool_stale）。
+		if h2t, err := http2.ConfigureTransports(tr); err == nil {
+			h2t.ReadIdleTimeout = 20 * time.Second
+			h2t.PingTimeout = 5 * time.Second
 		}
 	}
 	return tr
@@ -2696,6 +2708,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request, host, clientI
 			// 证书不受信任时看不到 resp.TLS，补一次后台嗅探，避免
 			// P0-2 只在“成功回源”场景生效。
 			s.sniffUpstreamMITM(targetHost)
+			// 回源失败要进站点看门狗：连续失败说明 MITM 这条路径对该站
+			// 走不通（源站不回响应头/只放行特定出口），到期自动改为直通，
+			// 否则用户每次访问都只会看到「上游连接失败」的诊断页。
+			s.noteSiteFailure(targetHost, "upstream")
 		}
 		trc.Action = "error"
 		// 客户端取消不是上游故障：单独成类并走 30s 聚合，避免上游代理抖动时
@@ -2787,6 +2803,9 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request, host, clientI
 				} else {
 					s.stats.Errors.Add(1)
 					s.noteError(targetHost, err, "h2_body")
+					// 回源响应体读取失败同样归入回源故障：h2->h1 重试也没救回来，
+					// 说明 MITM 这条路径对该站不可用，交给看门狗在连续失败后直通。
+					s.noteSiteFailure(targetHost, "upstream")
 				}
 				if s.cfg.FailMode == "open" {
 					s.log.Printf("upstream body failed for %s: %v", targetHost, err)
@@ -3149,6 +3168,9 @@ func writeUpstreamErrorPage(w http.ResponseWriter, host string, err error, proxy
 		`同一时间会有多个不同站点同时出现这一页。</p>` +
 		`<p class="tip">可先在本机终端执行 <code>curl -sv -o /dev/null https://` + host + `</code> 复核；` +
 		`若同样失败，请检查出口线路或稍后重试。</p>` +
+		`<p class="tip">同一域名在 10 分钟内累计 3 次回源失败后，NetSanitizer 会自动把该域名` +
+		`改为直连（不解密、也不过滤该站点的广告），15 分钟后自动恢复再试；` +
+		`改动通常 15 秒内对新建连接生效。如果本页反复出现，等十几秒再刷新一次通常就能打开。</p>` +
 		`<button onclick="location.reload()">重新加载</button></div></body></html>`
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

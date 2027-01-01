@@ -51,12 +51,20 @@ func newUTLSTransport(cfg *config.Runtime, h2 bool, mtls *mtlsStore, route *host
 		fb := cfg.UpstreamFallback
 		var lastErr error
 		for i, p := range paths {
-			actx, cancel := withAttemptTimeout(ctx, fb, addr)
+			// 与 dialUpstream 同口径：后面还有另一条出口可试时必须用短超时，
+			// 否则首个出口不可达就把请求拖满 15s（实测 github 就是 14~16s）。
+			important := fb || i < len(paths)-1
+			actx, cancel := withAttemptTimeout(ctx, important, addr)
 			raw, derr := dialUpstreamPath(actx, cfg, network, addr, p)
 			cancel()
 			if derr != nil {
 				if route != nil {
 					route.recordPath(p, derr)
+					if p == pathDirect {
+						// 直连拨号失败：记入直连事故窗口，后续 10 分钟同 host
+						// 直接优先代理，不再每个请求先等一次直连超时。
+						route.noteDirectDown(host)
+					}
 				}
 				lastErr = derr
 				continue
@@ -99,6 +107,11 @@ func newUTLSTransport(cfg *config.Runtime, h2 bool, mtls *mtlsStore, route *host
 		}
 		h2t := &http2.Transport{
 			Fingerprint: fingerprint,
+			// 上游空闲 h2 连接常被源站/中间设备静默回收，只有等请求复用时才
+			// 发现死连接（status 里的 upstream_pool_stale）。定期 PING 能提前
+			// 淘汰死连接，把「首个请求吃一次 EOF/超时」变成重连。
+			ReadIdleTimeout: 20 * time.Second,
+			PingTimeout:     5 * time.Second,
 			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 				return dialTLS(ctx, network, addr, []string{"h2"})
 			},

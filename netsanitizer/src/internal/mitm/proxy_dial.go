@@ -137,10 +137,17 @@ func upstreamPathOrder(ctx context.Context, cfg *config.Runtime, host, addr stri
 	}
 	info := route.lookupInfo(ctx, host)
 	if !cfg.UpstreamFallback {
-		if info.direct {
-			return []upstreamPath{pathDirect}
+		if !info.direct {
+			return []upstreamPath{pathProxy}
 		}
-		return []upstreamPath{pathProxy}
+		if route.directUnusable(host, time.Now()) {
+			// 直连刚失败过：这次直接给代理，直连只作兜底。
+			return []upstreamPath{pathProxy, pathDirect}
+		}
+		// 关闭 upstream_fallback 时仍保留「直连 → 代理」这一条单向事故兜底：
+		// 出口到源站不通（实测 github 的两个可用 IP 全部连不上）时代理是唯一
+		// 出路，没有这条兜底，用户只会看到 30s 后那一页“上游连接失败”。
+		return []upstreamPath{pathDirect, pathProxy}
 	}
 	proxyReady := route.proxyAllowed(time.Now())
 	switch {
@@ -174,7 +181,11 @@ func dialUpstream(ctx context.Context, cfg *config.Runtime, network, addr string
 	fallback := cfg != nil && cfg.UpstreamFallback
 	var lastErr error
 	for i, p := range paths {
-		actx, cancel := withAttemptTimeout(ctx, fallback, addr)
+		// 后面还有另一条出口可试时必须用短超时（dialAttemptTimeout）：否则首个
+		// 出口不可达就把整个请求拖到 upstream_header_timeout，用户看到的就是
+		// “转很久然后上游连接失败”。
+		short := fallback || i < len(paths)-1
+		actx, cancel := withAttemptTimeout(ctx, short, addr)
 		conn, err := dialUpstreamPath(actx, cfg, network, addr, p)
 		cancel()
 		if route != nil {
@@ -185,6 +196,11 @@ func dialUpstream(ctx context.Context, cfg *config.Runtime, network, addr string
 				route.noteFallback(host, paths[0], p, lastErr)
 			}
 			return conn, nil
+		}
+		if p == pathDirect && route != nil {
+			// 直连拨号失败（超时/拒绝/不可达）：记入直连事故窗口，后续 10 分钟
+			// 同 host 直接优先代理，不再每个请求先等一次直连超时。
+			route.noteDirectDown(host)
 		}
 		lastErr = err
 	}

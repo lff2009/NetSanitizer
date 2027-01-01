@@ -176,6 +176,13 @@ type hostRouter struct {
 	proxyFails      atomic.Uint64
 	proxyOks        atomic.Uint64
 
+	// 直连事故窗口：某 host 直连拨号刚失败过（超时/拒绝/不可达），
+	// 短时间内直接优先代理，避免每个请求先吃一次直连超时。
+	// 与代理熔断对称：那边防“代理坏了每个请求先等超时”，这边防“直连坏了
+	// 每个请求先等超时”。
+	directDownMu    sync.Mutex
+	directDownUntil map[string]time.Time
+
 	fbLogMu   sync.Mutex
 	fbLogSeen map[string]time.Time
 }
@@ -303,7 +310,43 @@ const (
 	// proxyOpenWindow，期间境外请求直接走直连，避免每个请求都等一次超时。
 	proxyFailThreshold = 3
 	proxyOpenWindow    = 60 * time.Second
+
+	// directDownWindow 是「直连对该 host 不可用」的观察窗口。窗口内把该 host
+	// 优先交给上游代理；到期自动重新给直连机会，线路恢复后回到直连。
+	directDownWindow = 10 * time.Minute
 )
+
+// noteDirectDown 记录 host 直连拨号失败，在 directDownWindow 内优先走代理。
+func (r *hostRouter) noteDirectDown(host string) {
+	if r == nil || host == "" {
+		return
+	}
+	r.directDownMu.Lock()
+	if r.directDownUntil == nil || len(r.directDownUntil) > 2048 {
+		r.directDownUntil = map[string]time.Time{}
+	}
+	_, existed := r.directDownUntil[host]
+	r.directDownUntil[host] = r.now().Add(directDownWindow)
+	r.directDownMu.Unlock()
+	if !existed {
+		log.Printf("upstream direct down for %s, prefer proxy for %s", host, directDownWindow)
+	}
+}
+
+// directUnusable 判断 host 是否处于「直连刚失败」窗口内。
+func (r *hostRouter) directUnusable(host string, now time.Time) bool {
+	if r == nil || host == "" {
+		return false
+	}
+	r.directDownMu.Lock()
+	exp, ok := r.directDownUntil[host]
+	if ok && !now.Before(exp) {
+		delete(r.directDownUntil, host)
+		ok = false
+	}
+	r.directDownMu.Unlock()
+	return ok
+}
 
 // proxyAllowed 返回代理当前是否可优先尝试（熔断窗口内返回 false）。
 func (r *hostRouter) proxyAllowed(now time.Time) bool {
