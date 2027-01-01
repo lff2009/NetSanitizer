@@ -154,6 +154,121 @@ python3 tools/make-ipk.py --arch x86_64 --version 1.0.1-r231
 | `dns_race_doh` | `https://dns.alidns.com/dns-query,https://doh.pub/dns-query` | 可信校验通道，终裁用；留空则只按明文票数决定。 |
 | `dns_static_hosts` | 空 | 静态 hosts 列表（uci list，一条 `域名 地址`），由 dnsmasq 直接应答；域名后缀匹配，可填多个地址。留空即关闭。 |
 
+## 推荐设置（开箱建议）
+
+分两步走：**先观察、再收紧**。装完默认 `enabled='0'`，不会自动接管流量；下面是经过实测的一套值，按场景取用即可，不必全部开启。
+
+### 第一步：接入后先观察 1 天
+
+目标是把「接管链路是否正常」和「规则会不会误杀」分开看。这一档只接管流量、记录判定，不真的删广告。
+
+| 项 | 推荐值 | 理由 |
+| --- | --- | --- |
+| `enabled` | `1` | 装完默认不接管，确认 `nft` 规则与 DNS 都生效后再放开 |
+| `decrypt_mode` | `smart` | 只解密规则命中的域名 + 显式解密名单，普通站点直通；先确认兼容性再考虑 `all` |
+| `semantic_mode` | `shadow` | 只记录评分候选、不删，用来判断语义引擎会不会误伤正文 |
+| `dfi_mode` | `shadow` | 同理，先看候选清单再决定是否拦截 |
+| `ips_mode` | `shadow` | 情报封禁误报代价高，确认名单命中都是恶意的再切 `enforce` |
+| `site_watchdog` | `1` | 站点兼容性看门狗，**不要关**：关掉后个别站点会一直失败到你自己发现 |
+| `pinning_learn` | `1` | 让证书固定/二次 TLS 的 App 自动学直通，而不是每次都握手失败 |
+
+```sh
+uci set netsanitizer.main.enabled='1'
+uci set netsanitizer.main.decrypt_mode='smart'
+uci set netsanitizer.main.semantic_mode='shadow'
+uci set netsanitizer.main.dfi_mode='shadow'
+uci set netsanitizer.main.ips_mode='shadow'
+uci set netsanitizer.main.site_watchdog='1'
+uci set netsanitizer.main.pinning_learn='1'
+uci commit netsanitizer
+/etc/init.d/netsanitizer restart
+```
+
+### 第二步：日常使用（稳定后收紧）
+
+| 项 | 推荐值 | 理由 |
+| --- | --- | --- |
+| `decrypt_mode` | `all` | 只有被解密的页面才能做服务端 HTML 语义剪枝与 DOM 物理删除；`smart` 下大部分站点只做 DNS/URL 层拦截 |
+| `semantic_mode` | `enforce` | 真正生效要靠它；先按站点降级，别整体退回 shadow |
+| `semantic_site_modes` | 个别站点 `=shadow` | 出现误杀时精确到域名观察（如 `bilibili.com=shadow`），比全局关掉安全 |
+| `semantic_exclude_paths` | 保留默认 | 默认已排除 `/x/playurl`、`/play/`、`/manifest`、`/heartbeat` 等取流路径，别把它们加进处理范围 |
+| `dfi_mode` | `auto` | 先影子学习，holdout 达标才自动切 block；不达标自动退回 shadow |
+| `html_clean_css` / `dom_clean` | `1` / `1` | 能物理删的 DOM 直接删，删了会带走正文的才退化成 CSS 隐藏 |
+| `scriptlets` | `1` | 规则里的 `##+js(...)` 需要它；影响站点脚本时再按站点关 |
+| `raw_scriptlets` | `0` | `#%#` 裸 JS 注入，只在自己审过规则来源时开 |
+| `hls_skip_live` | `1` | 直播清单删分片会卡播放，必须保留 |
+| `block_3p_cookies` | `0` | 默认关；开启后支付/登录跳转容易断，确认无碍再开 |
+
+```sh
+uci set netsanitizer.main.decrypt_mode='all'
+uci set netsanitizer.main.semantic_mode='enforce'
+uci set netsanitizer.main.dfi_mode='auto'
+uci commit netsanitizer
+/etc/init.d/netsanitizer restart
+```
+
+误杀排查顺序：`semantic_site_modes` 把该站降 shadow → 仍不对就 `semantic_exclude_sites` 整站排除 → 最后才考虑关 `semantic`。这样能保住其他站点的净化效果。
+
+### 上游回源（有可用 HTTP 代理时）
+
+开源版本**不预置任何上游地址**，代理要自己填。有稳定代理时建议这样配：
+
+| 项 | 推荐值 | 理由 |
+| --- | --- | --- |
+| `upstream_proxy_enable` | `1` | 总开关，关掉时下面的地址不生效 |
+| `upstream_proxy` | `http://127.0.0.1:7890`（示例） | 只支持 `http://` 的 CONNECT；`https`/`socks` 会退回标准 Transport |
+| `upstream_ip_route` | `1` | 按解析 IP 分流：国内直连、境外走代理，国内站不白绕一圈 |
+| `upstream_fallback` | `1` | 首选出口失败自动换另一条；**r231 起即使设 0 也保留「直连失败→代理补一次」的单向兜底**，但设 1 才同时获得代理熔断 |
+| `upstream_h2` / `upstream_utls` | `1` / `1` | 按 Chrome 指纹与 h2 回源，少踩「源站按指纹返回 403」 |
+| `upstream_header_timeout` | `30`（默认） | 单位秒，范围 5–120。**不要低于 15**：h2 到 h1 的降级重试也需要在同一个窗口内完成 |
+| `quic_mode` | `block` | QUIC 走 UDP，代理普遍不接管；放行会让部分站点的广告从 H3 旁路掉 |
+
+```sh
+uci set netsanitizer.main.upstream_proxy_enable='1'
+uci set netsanitizer.main.upstream_proxy='http://127.0.0.1:7890'
+uci set netsanitizer.main.upstream_ip_route='1'
+uci set netsanitizer.main.upstream_fallback='1'
+uci set netsanitizer.main.upstream_h2='1'
+uci set netsanitizer.main.upstream_utls='1'
+uci set netsanitizer.main.quic_mode='block'
+uci commit netsanitizer
+/etc/init.d/netsanitizer restart
+```
+
+两个已验证的坑：
+
+- **大文件上传不要走 MITM**：`uploads.github.com` 这类域名，上游要等整个 body 收完才回响应头，必然撞 `upstream_header_timeout`。它们已在内置 `passthrough.list`，别手动改成解密。
+- **直连出口可能整段不通**：某些网络到 GitHub 的可用节点全部超时（实测 `20.27.177.113`、`4.237.22.38` 直连 15s 无响应），此时「上游连接失败」页不是规则拦截，看页面上的“已尝试路径”就能区分；r231 起这类域名会在 10 分钟内自动优先走代理。
+
+### DNS（防污染 + 静态 hosts）
+
+| 项 | 推荐值 | 理由 |
+| --- | --- | --- |
+| `dns_mode` | `force` | 只有接管 DNS 才能清洗 HTTPS/SVCB 记录里的 ECH 参数、按域名前置阻断 |
+| `doh_block` | `1` | 阻止浏览器用自带 DoH 绕开接管；否则过滤会被旁路 |
+| `dns_prefilter` | `0` → 观察后 `1` | 只凭域名在 DNS 层直接 NXDOMAIN，激进但可能误杀；先关着看 HTTP 层拦截是否够用 |
+| `dns_race_hosts` | `github.com` 等你实际遇到的域名 | 并发多上游 + DoH 终裁，专治“最快的答案就是污染答案”；留空不影响其他域名性能 |
+| `dns_static_hosts` | 只填个别解析异常域 | 由 dnsmasq 直接应答；**不要拿它当广告白名单**，它是“钉地址”不是“放行名单” |
+
+```sh
+uci set netsanitizer.main.dns_mode='force'
+uci set netsanitizer.main.doh_block='1'
+# 名单用逗号或换行分隔，支持后缀匹配
+uci set netsanitizer.main.dns_race_hosts='github.com,gist.github.com'
+uci commit netsanitizer
+/etc/init.d/netsanitizer restart
+```
+
+### 按设备内存选资源档
+
+| 内存 | 推荐 | 说明 |
+| --- | --- | --- |
+| ≥ 1 GB（N100 / J4125 等 x86） | `rust_instances=1`、`edge_shards=4`、`go_maxprocs=2`、`yara_enabled=0` | 单进程多分片最省内存（实测 2 进程 345MB → 1 进程 178MB），需要故障隔离再调 2–4 |
+| 512 MB | `rust_instances=1`、`edge_shards=2`、`go_maxprocs=1`、`flow_enabled=0`、`media_tap_enabled=0` | 关掉旁路观察类进程，`ephemeral` 目录仍在 `/tmp` |
+| 256 MB | 同上，并把 `semantic_max_kb` 降到 `256`、`max_body_kb` 降到 `1024` | 只保留 DNS + URL 层过滤，语义/DFI 建议留 shadow 或关 |
+
+升级方式建议：**只替换文件，不整包重装**。apk 侧没有 conffile 保护，重装会用包内默认值覆盖 `/etc/config/netsanitizer`；换完去「部署自检」核对一遍（清单一致 = 没漏文件）。
+
 ## 安全与隐私
 
 - 解密只在本机完成，证书与密钥只落在设备 `/etc/netsanitizer/`，仓库不含任何证书、私钥、CA。
